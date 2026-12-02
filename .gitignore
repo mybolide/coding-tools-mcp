@@ -19,6 +19,9 @@ src-tauri/target
 # MCP Probe 本地运行时（wrapper、plan、env、图谱快照），勿提交
 .mcp-probe-kit/
 
+# 本地验证下载的安装包产物，勿提交（验证脚本本身入库）
+/scratch/dist-windows/
+
 # Cursor 自动生成的 mcp-probe-kit 规则
 .cursor/rules/mcp-probe-kit.mdc
 
