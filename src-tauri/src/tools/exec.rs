@@ -604,10 +604,16 @@ fn resolve_program(
             which::which(name).ok().and_then(|path| path.canonicalize().ok())
                 .is_some_and(|path| path == resolved)
         });
-        if !resolved.starts_with(&canonical_workspace) && !is_path_entry {
+        // 白名单显式登记的完整路径视为用户对该可执行文件的精确授权，
+        // 覆盖不在 PATH 上、也不在工作区内的安装型工具（如 KiCad.app 内的 kicad-cli）。
+        let is_allowlisted_path =
+            crate::tools::policy::is_allowlisted_executable_path(policy, &candidate);
+        if !resolved.starts_with(&canonical_workspace) && !is_path_entry && !is_allowlisted_path {
             return Err(WorkspaceError::Tool {
                 code: "EXECUTABLE_OUTSIDE_WORKSPACE",
-                message: format!("Workspace 外可执行文件被拒绝: {trimmed}"),
+                message: format!(
+                    "Workspace 外可执行文件被拒绝: {trimmed}（如需放行，请将该可执行文件的完整路径加入命令白名单）"
+                ),
                 category: "security",
                 retryable: false,
             });
@@ -617,7 +623,7 @@ fn resolve_program(
             .and_then(|value| value.to_str())
             .map(|value| format!(".{}", value.to_ascii_lowercase()))
             .unwrap_or_default();
-        if is_path_entry || (policy.workspace_local_entries
+        if is_path_entry || is_allowlisted_path || (policy.workspace_local_entries
             && (allowlisted || extension.is_empty() || policy.workspace_script_extensions.contains(&extension)))
         {
             // Canonicalize for containment above, but do not dereference the
@@ -715,6 +721,69 @@ mod tests {
             std::path::Path::new(&resolved),
             entry.canonicalize().unwrap()
         );
+    }
+
+    #[test]
+    fn whitelisted_full_path_authorizes_executable_outside_workspace() {
+        let parent = tempdir().expect("parent");
+        let workspace = parent.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace");
+        let tool_dir = parent.path().join("KiCad.app").join("Contents").join("MacOS");
+        std::fs::create_dir_all(&tool_dir).expect("tool dir");
+        let exe = tool_dir.join("kicad-cli");
+        std::fs::write(&exe, "stub").expect("exe");
+        let policy = crate::tools::policy::PolicySettings {
+            allowed_commands: [exe.to_string_lossy().into_owned()].into_iter().collect(),
+            ..Default::default()
+        };
+        let resolved = resolve_program(
+            exe.to_str().expect("utf8 path"),
+            &workspace,
+            &workspace,
+            &policy,
+        )
+        .expect("白名单完整路径必须精确放行工作区外的可执行文件");
+        assert_eq!(
+            std::path::Path::new(&resolved),
+            exe.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn directory_or_sibling_whitelist_entries_do_not_authorize_outside_executable() {
+        let parent = tempdir().expect("parent");
+        let workspace = parent.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace");
+        let tool_dir = parent.path().join("tools");
+        std::fs::create_dir_all(&tool_dir).expect("tool dir");
+        let exe = tool_dir.join("kicad-cli");
+        std::fs::write(&exe, "stub").expect("exe");
+        let sibling = tool_dir.join("other-tool");
+        std::fs::write(&sibling, "stub").expect("sibling");
+        // 目录本身、带尾分隔符的目录、同目录其他文件，都不能替代对目标文件的精确授权。
+        for entry in [
+            tool_dir.to_string_lossy().into_owned(),
+            format!("{}/", tool_dir.display()),
+            sibling.to_string_lossy().into_owned(),
+        ] {
+            let policy = crate::tools::policy::PolicySettings {
+                allowed_commands: [entry.clone()].into_iter().collect(),
+                ..Default::default()
+            };
+            let err = resolve_program(
+                exe.to_str().expect("utf8 path"),
+                &workspace,
+                &workspace,
+                &policy,
+            )
+            .expect_err("非精确匹配的白名单条目不得放行");
+            match err {
+                WorkspaceError::Tool { code, .. } => {
+                    assert_eq!(code, "EXECUTABLE_OUTSIDE_WORKSPACE", "entry: {entry}");
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+        }
     }
 
     #[cfg(windows)]

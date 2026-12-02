@@ -209,6 +209,48 @@ fn windows_unquoted_backslashes_reach_the_process_intact() {
     );
 }
 
+/// 回归：白名单登记完整路径后，工作区外、不在 PATH 上的可执行文件必须真正跑起来
+/// （对应 KiCad.app 内 kicad-cli 被 EXECUTABLE_OUTSIDE_WORKSPACE 误拒的线上问题）。
+#[cfg(unix)]
+#[test]
+fn whitelisted_full_path_executable_outside_workspace_really_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = tempfile::tempdir().unwrap();
+    let project = parent.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let tool = parent.path().join("kicad-cli");
+    std::fs::write(&tool, "#!/bin/sh\nprintf kicad-ok\n").unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut ctx = common::ctx_for(&project);
+    // 关闭工作区本地入口后，完整路径白名单仍须同时通过校验层与执行层两道门禁。
+    ctx.policy.workspace_local_entries = false;
+    ctx.policy
+        .allowed_commands
+        .insert(tool.to_string_lossy().into_owned());
+    let out = run(&ctx, format!("\"{}\" version", tool.display()), &project);
+    assert_eq!(out["command_ok"], true, "{out}");
+    assert_eq!(out["stdout"], "kicad-ok");
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_whitelist_entry_does_not_authorize_outside_executable() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = tempfile::tempdir().unwrap();
+    let project = parent.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let tool = parent.path().join("kicad-cli");
+    std::fs::write(&tool, "#!/bin/sh\nprintf should-not-run\n").unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut ctx = common::ctx_for(&project);
+    ctx.policy
+        .allowed_commands
+        .insert(parent.path().to_string_lossy().into_owned());
+    let out = run(&ctx, format!("\"{}\" version", tool.display()), &project);
+    assert_eq!(out["ok"], false, "{out}");
+    assert_eq!(out["error"]["code"], "EXECUTABLE_OUTSIDE_WORKSPACE");
+}
+
 #[test]
 fn outside_executable_cannot_impersonate_an_allowlisted_name() {
     let parent = tempfile::tempdir().unwrap();

@@ -300,7 +300,10 @@ pub fn validate_command_for_workspace(
             .workspace_script_extensions
             .iter()
             .any(|extension| base_name.to_ascii_lowercase().ends_with(extension));
+    let allowlisted_explicit_path = Path::new(executable).is_absolute()
+        && is_allowlisted_executable_path(policy, Path::new(executable));
     if !(is_allowlisted_program(policy, stem)
+        || allowlisted_explicit_path
         || (policy.workspace_local_entries && workspace_entry_candidate))
     {
         return Err(PolicyError(format!("Command is not allowlisted: {stem}")));
@@ -319,6 +322,23 @@ pub fn validate_command_for_workspace(
     }
 
     Ok(())
+}
+
+/// 完整路径精确授权：白名单中显式登记的绝对路径，canonicalize 后与目标可执行文件
+/// 完全一致才生效。不做目录前缀或 basename 放宽，避免放行同目录/同名的其他程序。
+/// 典型场景：KiCad.app 内的 kicad-cli、Flutter SDK 内的 dart 等不在 PATH 上的工具。
+pub(super) fn is_allowlisted_executable_path(policy: &PolicySettings, candidate: &Path) -> bool {
+    let Ok(resolved) = candidate.canonicalize() else {
+        return false;
+    };
+    policy.allowed_commands.iter().any(|entry| {
+        let entry_path = Path::new(entry);
+        entry_path.is_absolute()
+            && entry_path
+                .canonicalize()
+                .ok()
+                .is_some_and(|path| path == resolved)
+    })
 }
 
 pub(super) fn is_allowlisted_program(policy: &PolicySettings, name: &str) -> bool {
