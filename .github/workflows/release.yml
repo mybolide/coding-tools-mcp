@@ -1,9 +1,8 @@
 name: Desktop Release
 
+# 仅手动触发（gh workflow run release.yml -f release_tag=vX.Y.Z）。
+# 推 tag 不再自动打包：tag 只是版本标记，打包时机由发布人决定。
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       release_tag:
@@ -19,6 +18,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 手动触发时默认检出 main；必须锁定到指定 tag，保证包与版本标记一致。
+          ref: ${{ inputs.release_tag || github.ref_name }}
 
       - uses: actions/setup-node@v4
         with:
@@ -55,6 +57,9 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 手动触发时默认检出 main；必须锁定到指定 tag，保证包与版本标记一致。
+          ref: ${{ inputs.release_tag || github.ref_name }}
 
       - uses: actions/setup-node@v4
         with:
