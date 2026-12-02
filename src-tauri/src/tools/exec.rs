@@ -919,6 +919,29 @@ mod tests {
         );
     }
 
+    /// CI 慢机器上脚本宿主（PowerShell/Python）冷启动可能超过 yield 窗口；
+    /// 轮询保留会话直到命令真正退出，避免把时序抖动误报为执行失败
+    /// （与「环境变量按权限模式注入或拒绝」的修法一致）。
+    #[cfg(windows)]
+    fn wait_for_command_exit(ctx: &ToolContext, mut out: Value) -> Value {
+        for _ in 0..120 {
+            if out["termination_reason"].as_str() != Some("running") {
+                return out;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            out = call_tool(
+                ctx,
+                "write_stdin",
+                &json!({
+                    "session_id": out["session_id"],
+                    "chars": "",
+                    "yield_time_ms": 500
+                }),
+            );
+        }
+        out
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_workspace_scripts_and_python_unicode_execute_successfully() {
@@ -953,8 +976,9 @@ mod tests {
             let output = call_tool(
                 &ctx,
                 "exec_command",
-                &json!({ "cmd": command, "timeout_ms": 10_000, "yield_time_ms": 10_000 }),
+                &json!({ "cmd": command, "timeout_ms": 60_000, "yield_time_ms": 10_000 }),
             );
+            let output = wait_for_command_exit(&ctx, output);
             assert_eq!(output["ok"], true, "{command}: {output}");
             assert_eq!(output["command_ok"], true, "{command}: {output}");
         }
@@ -963,8 +987,9 @@ mod tests {
             let output = call_tool(
                 &ctx,
                 "exec_command",
-                &json!({ "cmd": "python -m workflow_probe", "timeout_ms": 10_000 }),
+                &json!({ "cmd": "python -m workflow_probe", "timeout_ms": 60_000 }),
             );
+            let output = wait_for_command_exit(&ctx, output);
             assert_eq!(output["command_ok"], true, "{output}");
             assert!(output["stdout"]
                 .as_str()
