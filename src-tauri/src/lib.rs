@@ -124,6 +124,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 
     let mut builder = TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
+        .show_menu_on_left_click(false)
         .tooltip("Coding Tools MCP")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => {
@@ -136,15 +137,19 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             }
             _ => {}
         })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            } = event
-            {
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
                 let _ = commands::window_chrome::show_main_window(tray.app_handle().clone());
             }
+            _ => {}
         });
 
     if let Some(icon) = app.default_window_icon() {

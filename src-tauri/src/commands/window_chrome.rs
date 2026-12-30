@@ -195,13 +195,153 @@ pub fn hide_to_tray(app: AppHandle) -> AppResult<()> {
 
 #[tauri::command]
 pub fn show_main_window(app: AppHandle) -> AppResult<()> {
-    let window = main_window(&app)?;
-    let _ = window.unminimize();
-    window
-        .show()
-        .map_err(|err| AppError::Message(format!("显示窗口失败: {err}")))?;
-    let _ = window.set_focus();
+    let _ = main_window(&app)?;
+    let app_for_main = app.clone();
+    app.run_on_main_thread(move || {
+        if let Ok(window) = main_window(&app_for_main) {
+            restore_and_focus_window(&window);
+        }
+    })
+    .map_err(|err| AppError::Message(format!("显示窗口失败: {err}")))?;
+
+    #[cfg(windows)]
+    {
+        let app_followup = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+            let app_inner = app_followup.clone();
+            let _ = app_followup.run_on_main_thread(move || {
+                if let Ok(window) = main_window(&app_inner) {
+                    ensure_windows_foreground(&window);
+                }
+            });
+        });
+    }
     Ok(())
+}
+
+fn restore_and_focus_window(window: &WebviewWindow) {
+    let _ = window.unminimize();
+    let _ = window.show();
+    ensure_window_on_visible_monitor(window);
+    #[cfg(windows)]
+    force_raise_windows_hwnd(window);
+    let _ = window.set_focus();
+}
+
+/// Check whether a physical window rectangle `(x, y, width, height)` has at least
+/// an `80x80` visible overlap with any connected monitor and is not parked at
+/// minimized sentinel coordinates.
+pub fn window_overlaps_any_monitor(
+    window_rect: (i32, i32, u32, u32),
+    monitors: &[(i32, i32, u32, u32)],
+) -> bool {
+    let (wx, wy, ww, wh) = window_rect;
+    if wx <= -10_000 || wy <= -10_000 || ww == 0 || wh == 0 {
+        return false;
+    }
+    if monitors.is_empty() {
+        return true;
+    }
+    let wx2 = wx.saturating_add(ww as i32);
+    let wy2 = wy.saturating_add(wh as i32);
+    let min_visible_w = 80.min(ww as i32);
+    let min_visible_h = 80.min(wh as i32);
+
+    monitors.iter().any(|&(mx, my, mw, mh)| {
+        if mw == 0 || mh == 0 {
+            return false;
+        }
+        let mx2 = mx.saturating_add(mw as i32);
+        let my2 = my.saturating_add(mh as i32);
+        let ix1 = wx.max(mx);
+        let iy1 = wy.max(my);
+        let ix2 = wx2.min(mx2);
+        let iy2 = wy2.min(my2);
+        (ix2 - ix1) >= min_visible_w && (iy2 - iy1) >= min_visible_h
+    })
+}
+
+fn ensure_window_on_visible_monitor(window: &WebviewWindow) {
+    let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) else {
+        return;
+    };
+    let monitors: Vec<(i32, i32, u32, u32)> = window
+        .available_monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| {
+            let p = m.position();
+            let s = m.size();
+            (p.x, p.y, s.width, s.height)
+        })
+        .collect();
+    if !window_overlaps_any_monitor((pos.x, pos.y, size.width, size.height), &monitors) {
+        let _ = window.center();
+    }
+}
+
+#[cfg(windows)]
+fn force_raise_windows_hwnd(window: &WebviewWindow) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+        SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
+    };
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+
+        let fg_hwnd = GetForegroundWindow();
+        let fg_tid = if !fg_hwnd.0.is_null() {
+            GetWindowThreadProcessId(fg_hwnd, None)
+        } else {
+            0
+        };
+        let cur_tid = GetCurrentThreadId();
+        let target_tid = GetWindowThreadProcessId(hwnd, None);
+
+        let attached_fg =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_target = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+
+        if attached_target {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn ensure_windows_foreground(window: &WebviewWindow) {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    if unsafe { GetForegroundWindow() } != hwnd {
+        force_raise_windows_hwnd(window);
+        let _ = window.set_focus();
+    }
 }
 
 #[tauri::command]
@@ -219,8 +359,8 @@ pub fn arm_allow_exit() {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_normal_window_size, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT,
-        MIN_WINDOW_WIDTH,
+        clamp_normal_window_size, window_overlaps_any_monitor, DEFAULT_WINDOW_HEIGHT,
+        DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
     };
 
     #[test]
@@ -242,5 +382,26 @@ mod tests {
         // Zero/uninitialized dimensions fall back to 1040x680 default
         let default_size = clamp_normal_window_size((0, 0), Some((1920, 1080)));
         assert_eq!(default_size, (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT));
+    }
+
+    #[test]
+    fn detects_offscreen_and_minimized_sentinel_positions_across_monitors() {
+        let monitors = vec![(0, 0, 2560, 1440), (2560, 0, 2560, 1440)];
+        assert!(window_overlaps_any_monitor(
+            (1200, 381, 1056, 719),
+            &monitors
+        ));
+        assert!(window_overlaps_any_monitor(
+            (2800, 120, 1040, 680),
+            &monitors
+        ));
+        assert!(!window_overlaps_any_monitor(
+            (-32000, -32000, 1040, 680),
+            &monitors
+        ));
+        assert!(!window_overlaps_any_monitor(
+            (5300, 200, 1040, 680),
+            &monitors
+        ));
     }
 }
