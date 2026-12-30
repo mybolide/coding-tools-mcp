@@ -17,9 +17,9 @@ use tower_http::cors::CorsLayer;
 
 use crate::audit::request_context_from_headers;
 use crate::auth::{
-    authorization_server_metadata, authorize_get, authorize_post, external_base_url,
+    authorization_server_metadata_for_mode, authorize_get, authorize_post, external_base_url,
     protected_resource_metadata, token_exchange, verify_bearer_header, verify_oauth_bearer_header,
-    AuthorizeForm, AuthorizeParams, OAuthRuntime, TokenForm,
+    AuthorizeForm, AuthorizeParams, OAuthRuntime, OAuthTokenAuthMode, TokenForm,
 };
 use crate::mcp::server::{handle_request_with_context, new_state, SharedState};
 use crate::mcp::upstream::UpstreamMcpManager;
@@ -97,13 +97,17 @@ pub fn spawn_listener(
         let password = oauth_password.unwrap_or_default();
         let token_secret = oauth_token_secret.unwrap_or_default();
         let oauth_base = external_base_url(&HeaderMap::new(), port, &configured_public_url);
-        Some(Arc::new(OAuthRuntime::new(
-            oauth_base,
-            auth.oauth_client_id.clone(),
-            oauth_client_secret.clone(),
-            password,
-            token_secret,
-        )))
+        let token_auth_mode = OAuthTokenAuthMode::from_config(&auth.oauth_token_auth_method);
+        Some(Arc::new(
+            OAuthRuntime::new(
+                oauth_base,
+                auth.oauth_client_id.clone(),
+                oauth_client_secret.clone(),
+                password,
+                token_secret,
+            )
+            .with_token_auth_mode(token_auth_mode),
+        ))
     } else {
         None
     };
@@ -431,9 +435,11 @@ async fn oauth_authorization_server_metadata(
         return oauth_not_configured();
     }
     let base = resolve_oauth_base(&state, &headers);
-    Json(authorization_server_metadata(
+    let mode = OAuthTokenAuthMode::from_config(&state.auth.oauth_token_auth_method);
+    Json(authorization_server_metadata_for_mode(
         &base,
         state.oauth_client_secret.as_deref(),
+        mode,
     ))
     .into_response()
 }

@@ -3,6 +3,37 @@ use serde_json::{json, Value};
 
 use crate::workspace::AuthConfig;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OAuthTokenAuthMode {
+    /// Default: advertise `client_secret_basic`, `client_secret_post`, and `none` when a secret
+    /// exists; strictly verify `client_secret` when supplied, allow PKCE-only when omitted.
+    #[default]
+    Auto,
+    /// Advertise and require `client_secret_basic` or `client_secret_post`.
+    ClientSecret,
+    /// Advertise `none` and use PKCE-only token exchange.
+    None,
+}
+
+impl OAuthTokenAuthMode {
+    pub fn from_config(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "client_secret" | "secret" | "required" => Self::ClientSecret,
+            "none" => Self::None,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn metadata_methods(self, client_secret: Option<&str>) -> Vec<&'static str> {
+        let has_secret = client_secret.is_some_and(|secret| !secret.is_empty());
+        match (self, has_secret) {
+            (Self::Auto, true) => vec!["client_secret_basic", "client_secret_post", "none"],
+            (Self::ClientSecret, true) => vec!["client_secret_basic", "client_secret_post"],
+            _ => vec!["none"],
+        }
+    }
+}
+
 impl AuthConfig {
     pub fn oauth_enabled(&self) -> bool {
         self.auth_type == "oauth"
@@ -147,6 +178,24 @@ pub fn authorization_server_metadata(base_url: &str, client_secret: Option<&str>
     })
 }
 
+pub fn authorization_server_metadata_for_mode(
+    base_url: &str,
+    client_secret: Option<&str>,
+    mode: OAuthTokenAuthMode,
+) -> Value {
+    let base = base_url.trim_end_matches('/');
+    let methods = mode.metadata_methods(client_secret);
+    json!({
+        "issuer": base,
+        "authorization_endpoint": format!("{base}/oauth/authorize"),
+        "token_endpoint": format!("{base}/oauth/token"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": methods,
+    })
+}
+
 pub fn protected_resource_metadata(base_url: &str) -> Value {
     let base = base_url.trim_end_matches('/');
     json!({
@@ -181,6 +230,39 @@ mod tests {
         assert_eq!(
             meta["token_endpoint_auth_methods_supported"],
             json!(["client_secret_post", "client_secret_basic"])
+        );
+    }
+
+    #[test]
+    fn authorization_metadata_supports_auto_secret_and_none_modes() {
+        let auto_meta = authorization_server_metadata_for_mode(
+            "https://example.com",
+            Some("secret"),
+            OAuthTokenAuthMode::Auto,
+        );
+        assert_eq!(
+            auto_meta["token_endpoint_auth_methods_supported"],
+            json!(["client_secret_basic", "client_secret_post", "none"])
+        );
+
+        let strict_meta = authorization_server_metadata_for_mode(
+            "https://example.com",
+            Some("secret"),
+            OAuthTokenAuthMode::ClientSecret,
+        );
+        assert_eq!(
+            strict_meta["token_endpoint_auth_methods_supported"],
+            json!(["client_secret_basic", "client_secret_post"])
+        );
+
+        let none_meta = authorization_server_metadata_for_mode(
+            "https://example.com",
+            Some("secret"),
+            OAuthTokenAuthMode::None,
+        );
+        assert_eq!(
+            none_meta["token_endpoint_auth_methods_supported"],
+            json!(["none"])
         );
     }
 

@@ -10,7 +10,7 @@
     type WorkspaceSecretKey,
     type SharedSecretKey,
   } from "$lib/api/secrets";
-  import type { AuthConfig } from "$lib/types";
+  import type { AuthConfig, OAuthTokenAuthMethod } from "$lib/types";
 
   export interface SaveAuthOptions {
     skipRuntimeRestart?: boolean;
@@ -28,9 +28,40 @@
     { value: "noauth", label: "不启用认证" },
   ] as const;
 
+  const OAUTH_TOKEN_AUTH_OPTIONS: readonly {
+    value: OAuthTokenAuthMethod;
+    label: string;
+    hint: string;
+  }[] = [
+    {
+      value: "auto",
+      label: "自动兼容（推荐：同时支持 Client Secret 与 PKCE）",
+      hint: "默认同时声明 client_secret_basic、client_secret_post 与 none；客户端携带密钥时严格校验，纯 PKCE 客户端也可直连。",
+    },
+    {
+      value: "client_secret",
+      label: "强制客户端密钥（client_secret_basic / post）",
+      hint: "仅允许携带有效 OAuth Client Secret 的客户端换取令牌。",
+    },
+    {
+      value: "none",
+      label: "仅 PKCE（none，不校验客户端密钥）",
+      hint: "仅校验授权口令与 PKCE S256，不向客户端声明或要求 Client Secret。",
+    },
+  ];
+
+  function normalizeTokenAuthMethod(value?: string): OAuthTokenAuthMethod {
+    return value === "client_secret" || value === "none" ? value : "auto";
+  }
+
   let { workspaceId, auth, onSaveProfile }: Props = $props();
 
-  let draft = $state<AuthConfig>({ type: "oauth", oauth_client_id: "", use_shared_secrets: false });
+  let draft = $state<AuthConfig>({
+    type: "oauth",
+    oauth_client_id: "",
+    use_shared_secrets: false,
+    oauth_token_auth_method: "auto",
+  });
   let saving = $state(false);
   let secrets = $state<Partial<Record<WorkspaceSecretKey, string>>>({});
   let loadedSecrets = $state<Partial<Record<WorkspaceSecretKey, string>>>({});
@@ -51,14 +82,26 @@
         ? draft.oauth_client_id !== loadedSharedOauthClientId
         : draft.oauth_client_id !== auth.oauth_client_id) ||
       draft.use_shared_secrets !== !!auth.use_shared_secrets ||
+      normalizeTokenAuthMethod(draft.oauth_token_auth_method) !==
+        normalizeTokenAuthMethod(auth.oauth_token_auth_method) ||
       secretsDirty,
   );
 
   const showOAuth = $derived(draft.type === "oauth");
   const showBearer = $derived(draft.type === "bearer");
+  const currentTokenAuthHint = $derived(
+    OAUTH_TOKEN_AUTH_OPTIONS.find(
+      (item) => item.value === normalizeTokenAuthMethod(draft.oauth_token_auth_method),
+    )?.hint ?? "",
+  );
 
   $effect(() => {
-    draft = { type: auth.type, oauth_client_id: auth.oauth_client_id, use_shared_secrets: !!auth.use_shared_secrets };
+    draft = {
+      type: auth.type,
+      oauth_client_id: auth.oauth_client_id,
+      use_shared_secrets: !!auth.use_shared_secrets,
+      oauth_token_auth_method: normalizeTokenAuthMethod(auth.oauth_token_auth_method),
+    };
   });
 
   $effect(() => {
@@ -183,6 +226,23 @@
   </label>
 
   {#if showOAuth}
+    <label class="grid gap-1">
+      <span class="text-xs text-[var(--color-text-muted)]">令牌验证方式</span>
+      <select
+        class="rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-1.5 text-sm"
+        bind:value={draft.oauth_token_auth_method}
+      >
+        {#each OAUTH_TOKEN_AUTH_OPTIONS as option}
+          <option value={option.value}>{option.label}</option>
+        {/each}
+      </select>
+      {#if currentTokenAuthHint}
+        <span class="text-[11px] leading-4 text-[var(--color-text-muted)]">
+          {currentTokenAuthHint}
+        </span>
+      {/if}
+    </label>
+
     <label class="grid gap-1">
       <span class="text-xs text-[var(--color-text-muted)]">OAuth 客户端 ID</span>
       <input

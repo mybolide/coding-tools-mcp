@@ -26,6 +26,13 @@
 
   const actions = $derived(actionsConfig(profile));
   const auth = $derived(profile.auth);
+  const mcpSecretHint = $derived(
+    auth.oauth_token_auth_method === "none"
+      ? "当前设为仅 PKCE（none），客户端无需填写"
+      : auth.oauth_token_auth_method === "client_secret"
+        ? "已开启强制密钥校验，客户端必填"
+        : "ChatGPT 连接器必填；纯 PKCE 客户端可留空",
+  );
 
   async function loadSecrets() {
     const seq = ++secretsLoadSeq;
@@ -126,6 +133,7 @@
         <CopyFieldRow
           label="OAuth Client Secret"
           value={secrets.oauth_client_secret ?? ""}
+          hint={mcpSecretHint}
           {loading}
         />
         <CopyFieldRow

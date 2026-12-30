@@ -40,6 +40,15 @@ impl SecretStore {
         DataStore::read_file(|data| Ok(data.shared_secrets.get(key).cloned()))
     }
 
+    pub fn regenerate_shared(key: &str) -> AppResult<String> {
+        let value = random_secret();
+        DataStore::update_file(|data| {
+            data.shared_secrets.insert(key.to_string(), value.clone());
+            Ok(())
+        })?;
+        Ok(value)
+    }
+
     pub fn get_app(scope: &str, item_id: &str) -> AppResult<Option<String>> {
         DataStore::read_file(|data| {
             Ok(data

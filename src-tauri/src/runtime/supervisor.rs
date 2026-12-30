@@ -275,9 +275,19 @@ impl RuntimeSupervisor {
                         auth.oauth_client_id = client_id;
                     }
                 }
-                // MCP OAuth matches legacy Python: client_secret is optional.
-                // ChatGPT connectors use PKCE only and do not send client_secret.
-                let oauth_client_secret = None;
+                let token_auth_mode =
+                    crate::auth::OAuthTokenAuthMode::from_config(&auth.oauth_token_auth_method);
+                let oauth_client_secret = if profile.auth.oauth_enabled()
+                    && token_auth_mode != crate::auth::OAuthTokenAuthMode::None
+                {
+                    Some(ensure_oauth_secret(
+                        &profile.id,
+                        "oauth_client_secret",
+                        use_shared,
+                    )?)
+                } else {
+                    None
+                };
                 let oauth_password = if profile.auth.oauth_enabled() {
                     resolve_secret(&profile.id, "oauth_password", use_shared)?
                 } else {
@@ -571,6 +581,17 @@ fn actions_oauth_secret(profile_id: &str, key: &str) -> AppResult<String> {
     match SecretStore::get(profile_id, key)? {
         Some(value) if !value.is_empty() => Ok(value),
         _ => SecretStore::regenerate(profile_id, key),
+    }
+}
+
+fn ensure_oauth_secret(profile_id: &str, key: &str, use_shared: bool) -> AppResult<String> {
+    if use_shared {
+        match SecretStore::get_shared(key)? {
+            Some(value) if !value.is_empty() => Ok(value),
+            _ => SecretStore::regenerate_shared(key),
+        }
+    } else {
+        actions_oauth_secret(profile_id, key)
     }
 }
 

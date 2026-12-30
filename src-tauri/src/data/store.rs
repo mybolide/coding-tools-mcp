@@ -34,8 +34,9 @@ impl DataStore {
         let existed_before = path.exists();
         let mut data = load_or_migrate()?;
         let imported = import_legacy_profiles_if_empty(&mut data)?;
-        let store = Self { data };
-        if !existed_before || imported > 0 {
+        let mut store = Self { data };
+        let backfilled = store.ensure_workspace_oauth_secrets();
+        if !existed_before || imported > 0 || backfilled {
             store.persist_unlocked()?;
         }
         if !existed_before {
@@ -181,7 +182,7 @@ impl DataStore {
     }
 
     pub fn init_workspace_secrets(&mut self, profile_id: &str) -> AppResult<()> {
-        // oauth_client_secret is optional for MCP OAuth (ChatGPT PKCE); not auto-generated.
+        self.set_workspace_secret(profile_id, "oauth_client_secret", &random_secret())?;
         self.set_workspace_secret(profile_id, "oauth_password", &random_secret())?;
         self.set_workspace_secret(profile_id, "oauth_token_secret", &random_secret())?;
         self.set_workspace_secret(profile_id, "bearer_token", &random_secret())?;
@@ -190,6 +191,27 @@ impl DataStore {
         self.set_workspace_secret(profile_id, "actions_oauth_password", &random_secret())?;
         self.set_workspace_secret(profile_id, "actions_oauth_token_secret", &random_secret())?;
         Ok(())
+    }
+
+    fn ensure_workspace_oauth_secrets(&mut self) -> bool {
+        let profile_ids: Vec<String> = self.data.profiles.iter().map(|p| p.id.clone()).collect();
+        let mut changed = false;
+        for profile_id in profile_ids {
+            let entry = self.data.workspace_secrets.entry(profile_id).or_default();
+            for key in [
+                "oauth_client_secret",
+                "oauth_password",
+                "oauth_token_secret",
+                "bearer_token",
+            ] {
+                let missing = entry.get(key).map(|v| v.is_empty()).unwrap_or(true);
+                if missing {
+                    entry.insert(key.to_string(), random_secret());
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     pub fn init_shared_secrets(&mut self) -> AppResult<()> {

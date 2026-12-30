@@ -16,10 +16,13 @@ export interface TunnelConfig {
   use_proxy?: boolean;
 }
 
+export type OAuthTokenAuthMethod = "auto" | "client_secret" | "none";
+
 export interface AuthConfig {
   type: string;
   oauth_client_id: string;
   use_shared_secrets?: boolean;
+  oauth_token_auth_method?: OAuthTokenAuthMethod;
 }
 
 export interface RuntimeConfig {

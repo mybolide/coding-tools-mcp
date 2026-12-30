@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "要创建或更新的 Release 标签，例如 v0.2.9"
+        description: "要创建或更新的 Release 标签，例如 v0.2.10"
         required: true
         type: string
       platform:
@@ -23,10 +23,10 @@ on:
         required: false
         type: choice
         options:
-          - macos-latest
           - macos-15-intel
+          - macos-latest
           - macos-15
-        default: macos-latest
+        default: macos-15-intel
 
 permissions:
   contents: write
@@ -62,7 +62,7 @@ jobs:
       - name: 检查前端与布局测试
         run: |
           npm run check
-          node --test tests/chatgpt-session-prompt-layout.test.mjs tests/sidebar-settings-collapse.test.mjs
+          node --test tests/chatgpt-session-prompt-layout.test.mjs tests/sidebar-settings-collapse.test.mjs tests/oauth-token-auth-method-ui.test.mjs
 
       - name: 运行 Rust 测试
         working-directory: src-tauri
@@ -80,7 +80,7 @@ jobs:
 
   build-universal-macos:
     if: ${{ (inputs.platform || 'both') != 'windows-only' }}
-    runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -110,7 +110,7 @@ jobs:
       - name: 检查前端与布局测试
         run: |
           npm run check
-          node --test tests/chatgpt-session-prompt-layout.test.mjs tests/sidebar-settings-collapse.test.mjs
+          node --test tests/chatgpt-session-prompt-layout.test.mjs tests/sidebar-settings-collapse.test.mjs tests/oauth-token-auth-method-ui.test.mjs
 
       - name: 运行 Rust 测试
         working-directory: src-tauri

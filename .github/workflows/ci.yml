@@ -48,7 +48,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
-      - run: node --test tests/chatgpt-session-prompt-layout.test.mjs tests/sidebar-settings-collapse.test.mjs
+      - run: node --test tests/chatgpt-session-prompt-layout.test.mjs tests/sidebar-settings-collapse.test.mjs tests/oauth-token-auth-method-ui.test.mjs
 
   windows:
     runs-on: windows-latest
@@ -67,7 +67,7 @@ jobs:
           workspaces: src-tauri
       - run: npm ci
       - run: npm run check
-      - run: node --test tests/chatgpt-session-prompt-layout.test.mjs tests/sidebar-settings-collapse.test.mjs
+      - run: node --test tests/chatgpt-session-prompt-layout.test.mjs tests/sidebar-settings-collapse.test.mjs tests/oauth-token-auth-method-ui.test.mjs
       - name: Rust tests including native Windows execution regressions
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
       - name: Build candidate without publishing a release

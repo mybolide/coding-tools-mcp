@@ -52,6 +52,9 @@ pub struct AuthConfig {
     pub oauth_client_id: String,
     #[serde(default)]
     pub use_shared_secrets: bool,
+    /// Token endpoint client authentication policy (`auto` | `client_secret` | `none`).
+    #[serde(default = "default_oauth_token_auth_method")]
+    pub oauth_token_auth_method: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +218,10 @@ fn default_oauth_client_id() -> String {
     format!("chatgpt-client-{}", &uuid::Uuid::new_v4().to_string()[..12])
 }
 
+fn default_oauth_token_auth_method() -> String {
+    "auto".to_string()
+}
+
 fn default_mcp_port() -> u16 {
     28766
 }
@@ -278,6 +285,7 @@ impl Default for AuthConfig {
             auth_type: default_auth_type(),
             oauth_client_id: default_oauth_client_id(),
             use_shared_secrets: false,
+            oauth_token_auth_method: default_oauth_token_auth_method(),
         }
     }
 }
