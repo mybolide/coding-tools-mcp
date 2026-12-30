@@ -9,12 +9,31 @@ on:
         description: "要创建或更新的 Release 标签，例如 v0.2.9"
         required: true
         type: string
+      platform:
+        description: "构建平台范围（某端排队超时后可单独补跑）"
+        required: false
+        type: choice
+        options:
+          - both
+          - windows-only
+          - macos-only
+        default: both
+      macos_runner:
+        description: "macOS Runner 类型（arm64 队列拥堵时可切到 macos-15-intel 交叉构建通用包）"
+        required: false
+        type: choice
+        options:
+          - macos-latest
+          - macos-15-intel
+          - macos-15
+        default: macos-latest
 
 permissions:
   contents: write
 
 jobs:
   build-windows:
+    if: ${{ (inputs.platform || 'both') != 'macos-only' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -60,7 +79,8 @@ jobs:
           if-no-files-found: error
 
   build-universal-macos:
-    runs-on: macos-latest
+    if: ${{ (inputs.platform || 'both') != 'windows-only' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -156,27 +176,56 @@ jobs:
     needs:
       - build-windows
       - build-universal-macos
+    if: >-
+      always() &&
+      (needs.build-windows.result == 'success' || needs.build-universal-macos.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: 下载 Windows EXE
+        if: ${{ needs.build-windows.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
           name: windows-exe
           path: dist/windows
 
       - name: 下载 macOS DMG
+        if: ${{ needs.build-universal-macos.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
           name: macos-dmg
           path: dist/macos
 
-      - name: 创建 Release 并上传安装包
+      - name: 确认存在可发布安装包
+        run: |
+          shopt -s nullglob
+          FILES=(dist/windows/*.exe dist/macos/*.dmg)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "::error::未找到任何可上传的安装包产物"
+            exit 1
+          fi
+          printf '待上传产物: %s\n' "${FILES[@]}"
+
+      - name: 创建或更新 Release 并上传已完成安装包
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
           name: Coding Tools MCP ${{ inputs.release_tag || github.ref_name }}
           generate_release_notes: true
-          fail_on_unmatched_files: true
+          fail_on_unmatched_files: false
           files: |
             dist/windows/*.exe
             dist/macos/*.dmg
+
+      - name: 检查是否仍有未完成的目标平台
+        run: |
+          PLATFORM="${{ inputs.platform || 'both' }}"
+          WIN_RES="${{ needs.build-windows.result }}"
+          MAC_RES="${{ needs.build-universal-macos.result }}"
+          if [ "$PLATFORM" != "macos-only" ] && [ "$WIN_RES" != "success" ]; then
+            echo "::error::Windows 构建未成功 ($WIN_RES)，已完成端产物已先行写入 Release，可单独补跑 windows-only"
+            exit 1
+          fi
+          if [ "$PLATFORM" != "windows-only" ] && [ "$MAC_RES" != "success" ]; then
+            echo "::error::macOS 构建未成功 ($MAC_RES，常见为 GitHub arm64 队列满)，Windows 产物已先行写入 Release，可用 platform=macos-only 搭配 macos_runner=macos-15-intel 补跑"
+            exit 1
+          fi

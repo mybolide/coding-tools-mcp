@@ -7,13 +7,22 @@ on:
         description: "可选：上传 DMG 到已存在的 Release，例如 v0.2.9"
         required: false
         type: string
+      macos_runner:
+        description: "macOS Runner 类型（arm64 排队超时可改选 macos-15-intel）"
+        required: false
+        type: choice
+        options:
+          - macos-latest
+          - macos-15-intel
+          - macos-15
+        default: macos-latest
 
 permissions:
   contents: read
 
 jobs:
   build-universal-macos:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
         with:
