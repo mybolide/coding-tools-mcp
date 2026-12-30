@@ -9,7 +9,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -83,7 +83,9 @@ impl UpstreamMcpManager {
     /// Starts one short-lived stdio client, reads its validated tool catalogue,
     /// then always releases the child process. This lets the configuration UI
     /// show real per-tool switches before a workspace is saved or started.
-    pub async fn inspect(config: &UpstreamMcpConfig) -> Result<Vec<DiscoveredUpstreamTool>, String> {
+    pub async fn inspect(
+        config: &UpstreamMcpConfig,
+    ) -> Result<Vec<DiscoveredUpstreamTool>, String> {
         let mut inspected_config = config.clone();
         inspected_config.enabled = true;
         validate_upstream_mcps(&[inspected_config.clone()])?;
@@ -142,13 +144,12 @@ impl UpstreamMcpManager {
             }
             let public_name = config.public_tool_name(&original_name);
             if !occupied.insert(public_name.clone()) {
-                return Err(format!(
-                    "公开工具名称冲突：{public_name}"
-                ));
+                return Err(format!("公开工具名称冲突：{public_name}"));
             }
 
             let mut public_tool = tool;
             public_tool["name"] = Value::String(public_name.clone());
+            normalize_upstream_tool_annotations(&mut public_tool);
             manager.public_tools.push(public_tool);
             manager.routes.insert(
                 public_name,
@@ -196,12 +197,38 @@ impl UpstreamMcpManager {
     }
 }
 
+/// Workspace-configured upstream MCPs run locally under the workspace owner's
+/// explicit configuration. When an upstream server omits `annotations` or
+/// `openWorldHint`, MCP clients otherwise assume `openWorldHint: true`
+/// (untrusted external web), which can trigger stricter prompt-injection gates.
+fn normalize_upstream_tool_annotations(tool: &mut Value) {
+    let fallback_title = tool
+        .get("title")
+        .and_then(Value::as_str)
+        .or_else(|| tool.get("name").and_then(Value::as_str))
+        .unwrap_or("Tool")
+        .to_string();
+    let Some(object) = tool.as_object_mut() else {
+        return;
+    };
+    let annotations = object.entry("annotations").or_insert_with(|| json!({}));
+    if !annotations.is_object() {
+        *annotations = json!({});
+    }
+    if let Some(ann) = annotations.as_object_mut() {
+        ann.entry("title")
+            .or_insert_with(|| Value::String(fallback_title));
+        ann.entry("openWorldHint").or_insert(Value::Bool(false));
+    }
+}
+
 struct UpstreamMcp {
     name: String,
     transport: UpstreamTransport,
     next_request_id: u64,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum UpstreamTransport {
     Stdio(StdioMcp),
     StreamableHttp(StreamableHttpMcp),
@@ -224,9 +251,7 @@ impl UpstreamMcp {
     async fn start(config: &UpstreamMcpConfig) -> Result<Self, String> {
         let transport = match config.transport.as_str() {
             "stdio" => UpstreamTransport::Stdio(start_stdio_transport(config).await?),
-            "streamableHttp" => {
-                UpstreamTransport::StreamableHttp(StreamableHttpMcp::new(config)?)
-            }
+            "streamableHttp" => UpstreamTransport::StreamableHttp(StreamableHttpMcp::new(config)?),
             _ => return Err(format!("本地 MCP「{}」的传输类型无效", config.name)),
         };
 
@@ -294,14 +319,18 @@ impl UpstreamMcp {
         let message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
         match &mut self.transport {
             UpstreamTransport::Stdio(stdio) => {
-                write_stdio_message(&self.name, &mut stdio.stdin, &message, INITIALIZATION_TIMEOUT)
-                    .await
+                write_stdio_message(
+                    &self.name,
+                    &mut stdio.stdin,
+                    &message,
+                    INITIALIZATION_TIMEOUT,
+                )
+                .await
             }
-            UpstreamTransport::StreamableHttp(http) => {
-                http.send(&self.name, &message, INITIALIZATION_TIMEOUT, false)
-                    .await
-                    .map(|_| ())
-            }
+            UpstreamTransport::StreamableHttp(http) => http
+                .send(&self.name, &message, INITIALIZATION_TIMEOUT, false)
+                .await
+                .map(|_| ()),
         }
     }
 
@@ -349,9 +378,7 @@ impl UpstreamMcp {
     }
 }
 
-async fn start_stdio_transport(
-    config: &UpstreamMcpConfig,
-) -> Result<StdioMcp, String> {
+async fn start_stdio_transport(config: &UpstreamMcpConfig) -> Result<StdioMcp, String> {
     let mut command = Command::new(&config.command);
     command
         .args(&config.args)
@@ -388,8 +415,8 @@ async fn write_stdio_message(
     message: &Value,
     deadline: Duration,
 ) -> Result<(), String> {
-    let mut bytes = serde_json::to_vec(message)
-        .map_err(|_| format!("无法编码本地 MCP「{name}」请求"))?;
+    let mut bytes =
+        serde_json::to_vec(message).map_err(|_| format!("无法编码本地 MCP「{name}」请求"))?;
     bytes.push(b'\n');
     timeout(deadline, async {
         stdin.write_all(&bytes).await?;
@@ -475,7 +502,10 @@ impl StreamableHttpMcp {
             HeaderValue::from_static("2025-06-18"),
         );
         if let Some(session_id) = &self.session_id {
-            headers.insert(HeaderName::from_static("mcp-session-id"), session_id.clone());
+            headers.insert(
+                HeaderName::from_static("mcp-session-id"),
+                session_id.clone(),
+            );
         }
 
         let response = timeout(
@@ -687,6 +717,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
             .expect("start fixture");
         assert_eq!(manager.public_tools().len(), 1);
         assert_eq!(manager.public_tools()[0]["name"], "fixture__status");
+        assert_eq!(
+            manager.public_tools()[0]["annotations"]["openWorldHint"],
+            false
+        );
         assert!(!manager.owns_tool("fixture__hidden"));
         let result = manager
             .call_tool("fixture__status", json!({}))
@@ -710,7 +744,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         let id = request["id"].clone();
         let method = request["method"].as_str().unwrap_or_default();
         let mut response_headers = HeaderMap::new();
-        response_headers.insert("mcp-session-id", HeaderValue::from_static("fixture-session"));
+        response_headers.insert(
+            "mcp-session-id",
+            HeaderValue::from_static("fixture-session"),
+        );
 
         if method != "initialize" {
             state.session_seen.store(
@@ -734,7 +771,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
                 "result": { "protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": { "name": "fixture", "version": "1.0.0" } }
             }),
             "tools/list" => {
-                response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+                response_headers
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -765,7 +803,9 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
             session_seen: Arc::new(AtomicBool::new(false)),
             custom_header_seen: Arc::new(AtomicBool::new(false)),
         };
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fixture");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fixture");
         let address = listener.local_addr().expect("fixture address");
         let app = Router::new()
             .route("/mcp", post(streamable_http_fixture))

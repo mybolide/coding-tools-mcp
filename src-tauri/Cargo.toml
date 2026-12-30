@@ -1,6 +1,6 @@
 [package]
 name = "coding-tools-mcp-desktop"
-version = "0.2.6"
+version = "0.2.9"
 description = "Coding Tools MCP desktop client"
 authors = ["Coding Tools MCP Contributors"]
 edition = "2021"
@@ -63,3 +63,10 @@ windows = { version = "0.61", features = [
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# 本地开发构建产物控制（避免 target 无限膨胀）：
+# Windows 下全量调试符号会让单个 .pdb 达到 200MB+，增量编译目录也会持续累积。
+# 这里只保留行号级调试信息，并关闭增量编译。仅影响本地 dev 构建，不影响 release 打包。
+[profile.dev]
+debug = "line-tables-only"
+incremental = false

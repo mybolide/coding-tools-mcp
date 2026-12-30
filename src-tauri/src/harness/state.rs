@@ -10,9 +10,9 @@ use uuid::Uuid;
 use walkdir::WalkDir;
 
 use super::model::{
-    BaselineEntry, CapabilityStatus, FileChangeRecord, HarnessEvent, HarnessStatus, OperationRecord,
-    ProjectBaseline, ProjectFileState, ProjectState, TaskSession,
-    TaskStatus, WorkspaceHarnessState, SCHEMA_VERSION,
+    BaselineEntry, CapabilityStatus, FileChangeRecord, HarnessEvent, HarnessStatus,
+    OperationRecord, ProjectBaseline, ProjectFileState, ProjectState, TaskSession, TaskStatus,
+    WorkspaceHarnessState, SCHEMA_VERSION,
 };
 use super::store::{HarnessError, HarnessResult, HarnessStore};
 
@@ -242,7 +242,8 @@ impl Harness {
             affected_files: Vec::new(),
             created_at: timestamp(),
         };
-        self.store.append_operation(&self.workspace_id, &operation)?;
+        self.store
+            .append_operation(&self.workspace_id, &operation)?;
         Ok(operation)
     }
 
@@ -655,9 +656,19 @@ mod tests {
         let workspace = tempdir().unwrap();
         let harness_root = tempdir().unwrap();
         fs::create_dir(workspace.path().join("Music")).unwrap();
-        fs::write(workspace.path().join("Music/private-library"), "unrelated data").unwrap();
-        let harness = Harness::new(workspace.path().to_path_buf(), harness_root.path().to_path_buf()).unwrap();
-        let status = harness.status_with_baseline(|| panic!("standalone status must not scan files")).unwrap();
+        fs::write(
+            workspace.path().join("Music/private-library"),
+            "unrelated data",
+        )
+        .unwrap();
+        let harness = Harness::new(
+            workspace.path().to_path_buf(),
+            harness_root.path().to_path_buf(),
+        )
+        .unwrap();
+        let status = harness
+            .status_with_baseline(|| panic!("standalone status must not scan files"))
+            .unwrap();
         assert!(status.task_id.is_none());
         assert!(status.writable);
         assert_eq!(status.baseline_matches, None);
@@ -705,11 +716,17 @@ mod tests {
     fn capture_baseline_prunes_skipped_directories() {
         let root = tempdir().expect("root");
         fs::create_dir_all(root.path().join("OneDrive").join("deep")).expect("onedrive");
-        fs::write(root.path().join("OneDrive").join("deep").join("cloud.bin"), vec![0u8; 1024])
-            .expect("cloud file");
+        fs::write(
+            root.path().join("OneDrive").join("deep").join("cloud.bin"),
+            vec![0u8; 1024],
+        )
+        .expect("cloud file");
         fs::create_dir_all(root.path().join("node_modules").join("pkg")).expect("nm");
         fs::write(
-            root.path().join("node_modules").join("pkg").join("index.js"),
+            root.path()
+                .join("node_modules")
+                .join("pkg")
+                .join("index.js"),
             "module.exports=1\n",
         )
         .expect("nm file");

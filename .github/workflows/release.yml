@@ -1,12 +1,12 @@
 name: Desktop Release
 
 # 仅手动触发（gh workflow run release.yml -f release_tag=vX.Y.Z）。
-# 推 tag 不再自动打包：tag 只是版本标记，打包时机由发布人决定。
+# 推代码或推 tag 均不会自动打包：tag 只是版本标记，打包时机由发布人决定。
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "要创建或更新的 Release 标签，例如 v0.1.22"
+        description: "要创建或更新的 Release 标签，例如 v0.2.9"
         required: true
         type: string
 
@@ -24,8 +24,12 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -36,8 +40,10 @@ jobs:
       - name: 安装前端依赖
         run: npm ci
 
-      - name: 检查前端
-        run: npm run check
+      - name: 检查前端与布局测试
+        run: |
+          npm run check
+          node --test tests/chatgpt-session-prompt-layout.test.mjs tests/sidebar-settings-collapse.test.mjs
 
       - name: 运行 Rust 测试
         working-directory: src-tauri
@@ -63,8 +69,12 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -77,23 +87,26 @@ jobs:
       - name: 安装前端依赖
         run: npm ci
 
-      - name: 检查前端
-        run: npm run check
+      - name: 检查前端与布局测试
+        run: |
+          npm run check
+          node --test tests/chatgpt-session-prompt-layout.test.mjs tests/sidebar-settings-collapse.test.mjs
 
       - name: 运行 Rust 测试
         working-directory: src-tauri
         run: cargo test
 
       - name: 仅构建通用版 macOS DMG
+        env:
+          CI: "true"
         run: npm run tauri -- build --target universal-apple-darwin --bundles dmg
 
       # 只构建 dmg 时 Tauri 会清理中间 .app，因此必须挂载 DMG 校验。
-      # 单架构包在 Intel Mac 上会显示禁止符号无法打开（issue #22），
-      # 签名不合格则会导致 TCC 授权反复弹窗，两类问题都在这里拦住。
-      - name: 校验 DMG 架构、签名与 Info.plist
+      # 先将 codesign -dv 输出一次性存入变量，避免 pipefail + grep -q 触发 SIGPIPE (exit 141)。
+      - name: 校验 DMG 架构、匿名签名与 Info.plist
         run: |
           set -euo pipefail
-          DMG="$(ls src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg | head -1)"
+          DMG="$(ls src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg | head -n 1)"
           echo "校验 $DMG"
           MOUNT="$(mktemp -d)"
           hdiutil attach "$DMG" -mountpoint "$MOUNT" -nobrowse -quiet
@@ -111,9 +124,17 @@ jobs:
           done
 
           codesign --verify --deep --strict --verbose=2 "$APP"
-          codesign -dv "$APP" 2>&1 | grep -q "Sealed Resources" \
+          CODESIGN_INFO="$(codesign -dv --verbose=4 "$APP" 2>&1)"
+          echo "$CODESIGN_INFO"
+          grep -q "Sealed Resources" <<<"$CODESIGN_INFO" \
             || { echo "::error::bundle 未封存资源，签名无效"; exit 1; }
-          SIGN_ID=$(codesign -dv "$APP" 2>&1 | sed -n 's/^Identifier=//p' | head -1)
+          grep -q "Info.plist entries" <<<"$CODESIGN_INFO" \
+            || { echo "::error::Info.plist 未绑定到签名"; exit 1; }
+          grep -q "^Signature=adhoc$" <<<"$CODESIGN_INFO" \
+            || { echo "::error::公开 Release 安装包必须保持匿名 adhoc 签名"; exit 1; }
+          grep -q "^TeamIdentifier=not set$" <<<"$CODESIGN_INFO" \
+            || { echo "::error::公开 Release 安装包不得包含个人或团队 TeamIdentifier"; exit 1; }
+          SIGN_ID="$(sed -n 's/^Identifier=//p' <<<"$CODESIGN_INFO" | head -n 1)"
           BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist")
           echo "sign=$SIGN_ID bundle=$BUNDLE_ID"
           [ "$SIGN_ID" = "$BUNDLE_ID" ] \

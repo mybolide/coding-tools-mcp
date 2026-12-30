@@ -17,9 +17,9 @@
   }
 
   const TOOL_PROFILE_OPTIONS = [
-    { value: "full", label: "完整工具" },
-    { value: "read-only", label: "只读工具" },
-    { value: "compat-readonly-all", label: "兼容只读" },
+    { value: "advanced", label: "完整工具（39 项，默认）" },
+    { value: "core", label: "核心工具（26 项）" },
+    { value: "read-only", label: "只读工具（17 项，仅允许读取）" },
   ] as const;
 
   const PERMISSION_MODE_OPTIONS = [
@@ -28,21 +28,32 @@
     { value: "dangerous", label: "完全放开" },
   ] as const;
 
+  function normalizeUiToolProfile(value: string): string {
+    switch (value) {
+      case "core":
+      case "read-only":
+        return value;
+      default:
+        return "advanced";
+    }
+  }
+
   let { toolProfile, permissionMode, allowedCommands, workspaceLocalEntries, workspaceScriptExtensions, onSave }: Props = $props();
 
-  let draftProfile = $state("full");
+  let draftProfile = $state("advanced");
   let draftMode = $state("trusted");
   let draftCommands = $state("");
   let draftLocalEntries = $state(true);
   let draftExtensions = $state(".exe,.bat,.cmd,.ps1");
   let saving = $state(false);
 
+  const normalizedToolProfile = $derived(normalizeUiToolProfile(toolProfile));
   const dirty = $derived(
-    draftProfile !== toolProfile || draftMode !== permissionMode || draftCommands !== allowedCommands || draftLocalEntries !== workspaceLocalEntries || draftExtensions !== workspaceScriptExtensions,
+    draftProfile !== normalizedToolProfile || draftMode !== permissionMode || draftCommands !== allowedCommands || draftLocalEntries !== workspaceLocalEntries || draftExtensions !== workspaceScriptExtensions,
   );
 
   $effect(() => {
-    draftProfile = toolProfile;
+    draftProfile = normalizeUiToolProfile(toolProfile);
     draftMode = permissionMode;
     draftCommands = allowedCommands;
     draftLocalEntries = workspaceLocalEntries;
@@ -101,6 +112,9 @@
       {/each}
     </select>
   </label>
+  <p class="text-xs text-[var(--color-text-muted)]">
+    协议层已默认对客户端下发免重复确认注解；实际读写与命令执行边界由「只读工具」档位及「权限模式」在本地严格控制。
+  </p>
   <p class="text-xs text-[var(--color-text-muted)]">
     「完全放开」模式下，命令白名单、环境变量（env）、网络命令等限制全部解除，可直接运行 psql/mysql 等数据库客户端并传入凭据；仅保留工作区边界与命令注入拦截。普通模式（受信任/安全受限）下这些限制仍然生效。
   </p>

@@ -1,6 +1,7 @@
 <script lang="ts">
   import "../app.css";
   import { onMount } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
   import { goto } from "$app/navigation";
   import { page } from "$app/stores";
   import { pickWorkspaceDirectory } from "$lib/pick-workspace-directory";
@@ -23,6 +24,19 @@
 
   let { children } = $props();
   let closeConfirmOpen = $state(false);
+  let settingsOpen = $state(false);
+
+  const SETTINGS_ITEMS = [
+    { path: "/settings/general", label: "通用" },
+    { path: "/settings/keys", label: "共享密钥" },
+    { path: "/settings/audit", label: "运行日志" },
+    { path: "/settings/frp", label: "FRP 配置" },
+    { path: "/settings/software", label: "软件管理" },
+  ] as const;
+
+  const activeSettingsLabel = $derived(
+    SETTINGS_ITEMS.find((item) => $page.url.pathname === item.path)?.label ?? "",
+  );
 
   async function refreshWorkspaces() {
     const items = await listWorkspaces();
@@ -55,6 +69,7 @@
       if (!selected) return;
       const profile = await createWorkspace(selected);
       await refreshWorkspaces();
+      settingsOpen = false;
       goto(`/workspace/${profile.id}`);
     } catch (error) {
       showToast(String(error), {
@@ -66,27 +81,13 @@
   }
 
   function openWorkspace(id: string) {
+    settingsOpen = false;
     goto(`/workspace/${id}`);
   }
 
-  function openFrpSettings() {
-    goto("/settings/frp");
-  }
-
-  function openSoftwareSettings() {
-    goto("/settings/software");
-  }
-
-  function openGeneralSettings() {
-    goto("/settings/general");
-  }
-
-  function openKeysSettings() {
-    goto("/settings/keys");
-  }
-
-  function openAuditSettings() {
-    goto("/settings/audit");
+  function openSettingsPage(path: string) {
+    settingsOpen = true;
+    goto(path);
   }
 
   onMount(() => {
@@ -94,6 +95,20 @@
     const stopClose = startCloseGuard(() => {
       closeConfirmOpen = true;
     });
+    let unlistenRestore: (() => void) | undefined;
+    let disposed = false;
+    void (async () => {
+      try {
+        unlistenRestore = await listen("runtimes-restored", () => {
+          void refreshWorkspaces();
+        });
+        if (disposed) {
+          unlistenRestore();
+        }
+      } catch {
+        // Non-Tauri environment: ignore.
+      }
+    })();
     void (async () => {
       await refreshWorkspaces();
       const path = $page.url.pathname;
@@ -107,49 +122,29 @@
       }
     })();
     return () => {
+      disposed = true;
+      unlistenRestore?.();
       stopGuard();
       stopClose();
     };
   });
 </script>
 
-<AppShell onAddWorkspace={addWorkspace}>
+<AppShell
+  onAddWorkspace={addWorkspace}
+  bind:settingsOpen
+  settingsActiveLabel={activeSettingsLabel}
+>
   {#snippet settingsNav()}
-    <button
-      type="button"
-      class="tx-settings-link {$page.url.pathname === '/settings/general' ? 'active' : ''}"
-      onclick={openGeneralSettings}
-    >
-      通用
-    </button>
-    <button
-      type="button"
-      class="tx-settings-link {$page.url.pathname === '/settings/keys' ? 'active' : ''}"
-      onclick={openKeysSettings}
-    >
-      共享密钥
-    </button>
-    <button
-      type="button"
-      class="tx-settings-link {$page.url.pathname === '/settings/audit' ? 'active' : ''}"
-      onclick={openAuditSettings}
-    >
-      运行日志
-    </button>
-    <button
-      type="button"
-      class="tx-settings-link {$page.url.pathname === '/settings/frp' ? 'active' : ''}"
-      onclick={openFrpSettings}
-    >
-      FRP 配置
-    </button>
-    <button
-      type="button"
-      class="tx-settings-link {$page.url.pathname === '/settings/software' ? 'active' : ''}"
-      onclick={openSoftwareSettings}
-    >
-      软件管理
-    </button>
+    {#each SETTINGS_ITEMS as item (item.path)}
+      <button
+        type="button"
+        class="tx-settings-link {$page.url.pathname === item.path ? 'active' : ''}"
+        onclick={() => openSettingsPage(item.path)}
+      >
+        {item.label}
+      </button>
+    {/each}
   {/snippet}
   {#snippet sidebar()}
     <div class="space-y-1">

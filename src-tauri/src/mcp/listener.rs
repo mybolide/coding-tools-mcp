@@ -3,7 +3,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::{Form, Query, State};
-use axum::http::{header::CACHE_CONTROL, HeaderMap, StatusCode};
+use axum::http::{
+    header::{ACCEPT, ALLOW, CACHE_CONTROL},
+    HeaderMap, HeaderName, HeaderValue, StatusCode,
+};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -21,9 +24,9 @@ use crate::auth::{
 use crate::mcp::server::{handle_request_with_context, new_state, SharedState};
 use crate::mcp::upstream::UpstreamMcpManager;
 use crate::secret::SecretStore;
+use crate::tools::policy::PolicySettings;
 use crate::tools::Workspace;
 use crate::tunnel::append_profile_log;
-use crate::tools::policy::PolicySettings;
 use crate::workspace::{AuthConfig, RuntimeConfig};
 
 pub type ShutdownSender = oneshot::Sender<()>;
@@ -39,6 +42,7 @@ struct ListenerState {
     bearer_token: Option<String>,
     oauth: Option<Arc<OAuthRuntime>>,
     oauth_client_secret: Option<String>,
+    http_session_id: String,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -56,14 +60,11 @@ pub fn spawn_listener(
 ) -> Result<(ShutdownSender, tauri::async_runtime::JoinHandle<()>), String> {
     let workspace_display = workspace_path.display().to_string();
     let workspace = Workspace::new(workspace_path).map_err(|e| e.message())?;
-    if matches!(
-        crate::tools::registry::normalize_tool_profile(&runtime.tool_profile),
-        "read-only" | "compat-readonly-all"
-    ) && !upstream.public_tools().is_empty()
+    if crate::tools::registry::normalize_tool_profile(&runtime.tool_profile) == "read-only"
+        && !upstream.public_tools().is_empty()
     {
         return Err(
-            "只读工具档位不能公开本地 MCP 工具；请切换到核心或完整工具档位后再启动"
-                .to_string(),
+            "只读工具档位不能公开本地 MCP 工具；请切换到核心或完整工具档位后再启动".to_string(),
         );
     }
     // Bind before starting local children. A port collision must not leave an
@@ -95,11 +96,7 @@ pub fn spawn_listener(
     let oauth = if auth.oauth_enabled() {
         let password = oauth_password.unwrap_or_default();
         let token_secret = oauth_token_secret.unwrap_or_default();
-        let oauth_base = external_base_url(
-            &HeaderMap::new(),
-            port,
-            &configured_public_url,
-        );
+        let oauth_base = external_base_url(&HeaderMap::new(), port, &configured_public_url);
         Some(Arc::new(OAuthRuntime::new(
             oauth_base,
             auth.oauth_client_id.clone(),
@@ -120,6 +117,7 @@ pub fn spawn_listener(
         bearer_token,
         oauth,
         oauth_client_secret,
+        http_session_id: uuid::Uuid::new_v4().simple().to_string(),
     };
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let profile_id = state.workspace_id.clone();
@@ -152,7 +150,12 @@ async fn serve(
     let access_log_state =
         crate::access_log::AccessLogState::new(profile_id.clone(), "mcp", state.mcp.audit_store());
     let app = Router::new()
-        .route("/mcp", get(mcp_discovery).post(mcp_post))
+        .route("/mcp", get(mcp_get).post(mcp_post))
+        .route("/.well-known/mcp.json", get(mcp_well_known_discovery))
+        .route(
+            "/.well-known/mcp/server-card.json",
+            get(mcp_well_known_discovery),
+        )
         .route(
             "/.well-known/oauth-authorization-server",
             get(oauth_authorization_server_metadata),
@@ -161,7 +164,10 @@ async fn serve(
             "/.well-known/oauth-protected-resource",
             get(oauth_protected_resource_metadata),
         )
-        .route("/oauth/authorize", get(oauth_authorize_get).post(oauth_authorize_post))
+        .route(
+            "/oauth/authorize",
+            get(oauth_authorize_get).post(oauth_authorize_post),
+        )
         .route("/oauth/token", post(oauth_token_post))
         .with_state(state)
         .layer(CorsLayer::permissive())
@@ -196,6 +202,44 @@ fn bind_listener(port: u16) -> Result<tokio::net::TcpListener, String> {
         .map_err(|err| format!("MCP 本地监听器初始化失败: {err}"))
 }
 
+fn attach_mcp_session_header(mut response: Response, session_id: &str) -> Response {
+    if let Ok(value) = HeaderValue::from_str(session_id) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("mcp-session-id"), value);
+    }
+    response
+}
+
+fn accepts_only_event_stream(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(ACCEPT).and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("text/event-stream")
+        && !lower.contains("application/json")
+        && !lower.contains("*/*")
+}
+
+async fn mcp_get(State(state): State<ListenerState>, headers: HeaderMap) -> Response {
+    if accepts_only_event_stream(&headers) {
+        if let Some(response) = require_mcp_auth(&state, &headers) {
+            return attach_mcp_session_header(response, &state.http_session_id);
+        }
+        let response = (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(ALLOW, "GET, POST, OPTIONS"), (CACHE_CONTROL, "no-store")],
+        )
+            .into_response();
+        return attach_mcp_session_header(response, &state.http_session_id);
+    }
+    attach_mcp_session_header(mcp_discovery().await, &state.http_session_id)
+}
+
+async fn mcp_well_known_discovery(State(state): State<ListenerState>) -> Response {
+    attach_mcp_session_header(mcp_discovery().await, &state.http_session_id)
+}
+
 async fn mcp_discovery() -> Response {
     ([(CACHE_CONTROL, "no-store")], Json(mcp_discovery_payload())).into_response()
 }
@@ -218,12 +262,12 @@ async fn mcp_post(
     Json(body): Json<Value>,
 ) -> Response {
     if let Some(response) = require_mcp_auth(&state, &headers) {
-        return response;
+        return attach_mcp_session_header(response, &state.http_session_id);
     }
     let method = body
         .get("method")
         .and_then(Value::as_str)
-        .unwrap_or("")
+        .unwrap_or(if body.is_array() { "batch" } else { "" })
         .to_string();
     let request_id = body.get("id").cloned().unwrap_or(Value::Null);
     let tool_name = body
@@ -254,6 +298,7 @@ async fn mcp_post(
 
     let mcp = state.mcp.clone();
     let profile_id = state.workspace_id.clone();
+    let session_id = state.http_session_id.clone();
     let result = tokio::task::spawn_blocking(move || {
         handle_request_with_context(&mcp, &body, &request_context)
     })
@@ -263,8 +308,16 @@ async fn mcp_post(
             append_profile_log(
                 &profile_id,
                 "mcp-requests.log",
-                &format!("[rpc] completed id={} method={} tool={}", request_id, method, tool_name),
+                &format!(
+                    "[rpc] completed id={} method={} tool={}",
+                    request_id, method, tool_name
+                ),
             );
+            if response.is_null() {
+                let accepted =
+                    (StatusCode::ACCEPTED, [(CACHE_CONTROL, "no-store")]).into_response();
+                return attach_mcp_session_header(accepted, &session_id);
+            }
             if tool_name == "exec_command" || tool_name == "exec_health_check" {
                 let structured = response
                     .get("result")
@@ -313,7 +366,7 @@ async fn mcp_post(
                     ),
                 );
             }
-            Json(response).into_response()
+            attach_mcp_session_header(Json(response).into_response(), &session_id)
         }
         Err(error) => {
             append_profile_log(
@@ -336,7 +389,7 @@ async fn mcp_post(
                     ),
                 );
             }
-            Json(json!({
+            let failed = Json(json!({
                 "jsonrpc": "2.0",
                 "id": request_id,
                 "error": {
@@ -350,7 +403,8 @@ async fn mcp_post(
                     }
                 }
             }))
-            .into_response()
+            .into_response();
+            attach_mcp_session_header(failed, &session_id)
         }
     }
 }
@@ -391,7 +445,10 @@ async fn oauth_protected_resource_metadata(
     if !state.auth.oauth_enabled() {
         return oauth_not_configured();
     }
-    Json(protected_resource_metadata(&resolve_oauth_base(&state, &headers))).into_response()
+    Json(protected_resource_metadata(&resolve_oauth_base(
+        &state, &headers,
+    )))
+    .into_response()
 }
 
 async fn oauth_authorize_get(
@@ -401,11 +458,7 @@ async fn oauth_authorize_get(
     let Some(oauth) = state.oauth.as_ref() else {
         return oauth_not_configured();
     };
-    authorize_get(
-        oauth,
-        params,
-        Some(state.workspace_path.as_str()),
-    )
+    authorize_get(oauth, params, Some(state.workspace_path.as_str()))
 }
 
 async fn oauth_authorize_post(
@@ -431,12 +484,7 @@ async fn oauth_token_post(
         )
             .into_response();
     };
-    token_exchange(
-        oauth,
-        &headers,
-        form,
-        &resolve_oauth_base(&state, &headers),
-    )
+    token_exchange(oauth, &headers, form, &resolve_oauth_base(&state, &headers))
 }
 
 fn oauth_not_configured() -> Response {
@@ -449,10 +497,13 @@ fn oauth_not_configured() -> Response {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::header::CACHE_CONTROL;
+    use axum::http::{
+        header::{ACCEPT, CACHE_CONTROL},
+        HeaderMap,
+    };
     use axum::response::IntoResponse;
 
-    use super::{bind_listener, mcp_discovery, mcp_discovery_payload};
+    use super::{accepts_only_event_stream, bind_listener, mcp_discovery, mcp_discovery_payload};
 
     #[test]
     fn bind_listener_reports_port_conflict_synchronously() {
@@ -474,5 +525,25 @@ mod tests {
         let response = mcp_discovery().await.into_response();
 
         assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+    }
+
+    #[test]
+    fn event_stream_detection_distinguishes_sse_probe_from_discovery_get() {
+        let mut sse_only = HeaderMap::new();
+        sse_only.insert(ACCEPT, "text/event-stream".parse().unwrap());
+        assert!(accepts_only_event_stream(&sse_only));
+
+        let mut mixed = HeaderMap::new();
+        mixed.insert(
+            ACCEPT,
+            "application/json, text/event-stream".parse().unwrap(),
+        );
+        assert!(!accepts_only_event_stream(&mixed));
+
+        let mut wildcard = HeaderMap::new();
+        wildcard.insert(ACCEPT, "*/*".parse().unwrap());
+        assert!(!accepts_only_event_stream(&wildcard));
+
+        assert!(!accepts_only_event_stream(&HeaderMap::new()));
     }
 }

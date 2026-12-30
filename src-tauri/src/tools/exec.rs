@@ -9,10 +9,10 @@ use tokio::process::Command;
 
 use std::sync::Arc;
 
-use crate::tools::context::ToolContext;
 use super::command_line::split_command;
 use super::exec_paths::resolve_workdir;
 use super::policy::is_allowlisted_program;
+use crate::tools::context::ToolContext;
 use crate::tools::session::{ExecSession, SessionStore};
 use crate::tools::workspace::{tool_ok, WorkspaceError};
 
@@ -67,7 +67,7 @@ pub fn exec_command(ctx: &ToolContext, args: &Value) -> Result<Value, WorkspaceE
     let yield_ms = args
         .get("yield_time_ms")
         .and_then(Value::as_u64)
-        .unwrap_or(1000)
+        .unwrap_or(10_000)
         .min(30_000);
     let tty = args.get("tty").and_then(Value::as_bool).unwrap_or(false);
     let stdin_text = args.get("stdin").and_then(Value::as_str).unwrap_or("");
@@ -598,12 +598,19 @@ fn resolve_program(
                     category: "runtime",
                     retryable: true,
                 })?;
-        let base_name = candidate.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        let base_name = candidate
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
         let allowlisted = is_allowlisted_program(policy, base_name);
-        let is_path_entry = allowlisted && policy.allowed_commands.iter().any(|name| {
-            which::which(name).ok().and_then(|path| path.canonicalize().ok())
-                .is_some_and(|path| path == resolved)
-        });
+        let is_path_entry = allowlisted
+            && policy.allowed_commands.iter().any(|name| {
+                which::which(name)
+                    .ok()
+                    .and_then(|path| path.canonicalize().ok())
+                    .is_some_and(|path| path == resolved)
+                    || matches_platform_shim_target(name, &resolved)
+            });
         // 白名单显式登记的完整路径视为用户对该可执行文件的精确授权，
         // 覆盖不在 PATH 上、也不在工作区内的安装型工具（如 KiCad.app 内的 kicad-cli）。
         let is_allowlisted_path =
@@ -623,13 +630,20 @@ fn resolve_program(
             .and_then(|value| value.to_str())
             .map(|value| format!(".{}", value.to_ascii_lowercase()))
             .unwrap_or_default();
-        if is_path_entry || is_allowlisted_path || (policy.workspace_local_entries
-            && (allowlisted || extension.is_empty() || policy.workspace_script_extensions.contains(&extension)))
+        if is_path_entry
+            || is_allowlisted_path
+            || (policy.workspace_local_entries
+                && (allowlisted
+                    || extension.is_empty()
+                    || policy.workspace_script_extensions.contains(&extension)))
         {
             // Canonicalize for containment above, but do not dereference the
             // executable at launch: Python discovers pyvenv.cfg from its entry.
-            let entry = candidate.parent().and_then(|parent| parent.canonicalize().ok())
-                .map(|parent| parent.join(candidate.file_name().unwrap())).unwrap_or(candidate);
+            let entry = candidate
+                .parent()
+                .and_then(|parent| parent.canonicalize().ok())
+                .map(|parent| parent.join(candidate.file_name().unwrap()))
+                .unwrap_or(candidate);
             return Ok(entry.to_string_lossy().into_owned());
         }
         return Err(WorkspaceError::Tool {
@@ -657,6 +671,60 @@ fn resolve_program(
             category: "runtime",
             retryable: false,
         })
+}
+
+#[cfg(unix)]
+fn matches_platform_shim_target(name: &str, resolved: &Path) -> bool {
+    if name.contains(['/', '\\']) {
+        return false;
+    }
+    let Ok(which_path) = which::which(name) else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    if which_path.starts_with("/usr/bin")
+        && std::process::Command::new("/usr/bin/xcrun")
+            .args(["--find", name])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| {
+                Path::new(String::from_utf8_lossy(&out.stdout).trim())
+                    .canonicalize()
+                    .ok()
+            })
+            .is_some_and(|path| path == resolved)
+    {
+        return true;
+    }
+    if matches!(name, "python" | "python3") {
+        if let Ok(out) = std::process::Command::new(&which_path)
+            .args([
+                "-c",
+                "import sys; print(sys.executable); print(getattr(sys, '_base_executable', ''))",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .filter_map(|line| Path::new(line).canonicalize().ok())
+                    .any(|path| path == resolved)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(unix))]
+fn matches_platform_shim_target(_name: &str, _resolved: &Path) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -728,7 +796,11 @@ mod tests {
         let parent = tempdir().expect("parent");
         let workspace = parent.path().join("workspace");
         std::fs::create_dir(&workspace).expect("workspace");
-        let tool_dir = parent.path().join("KiCad.app").join("Contents").join("MacOS");
+        let tool_dir = parent
+            .path()
+            .join("KiCad.app")
+            .join("Contents")
+            .join("MacOS");
         std::fs::create_dir_all(&tool_dir).expect("tool dir");
         let exe = tool_dir.join("kicad-cli");
         std::fs::write(&exe, "stub").expect("exe");
@@ -743,10 +815,7 @@ mod tests {
             &policy,
         )
         .expect("白名单完整路径必须精确放行工作区外的可执行文件");
-        assert_eq!(
-            std::path::Path::new(&resolved),
-            exe.canonicalize().unwrap()
-        );
+        assert_eq!(std::path::Path::new(&resolved), exe.canonicalize().unwrap());
     }
 
     #[test]
@@ -912,7 +981,8 @@ mod tests {
         // Ensure console-subsystem programs (python.exe) also go through the
         // hidden-window flag path; Command does not expose creation_flags for
         // direct assertion, so this only verifies construction still succeeds.
-        let python = command_for_program("C:/Python312/python.exe", &["-c".into(), "print(1)".into()]);
+        let python =
+            command_for_program("C:/Python312/python.exe", &["-c".into(), "print(1)".into()]);
         assert_eq!(
             python.as_std().get_program().to_string_lossy(),
             "C:/Python312/python.exe"

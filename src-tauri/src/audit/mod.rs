@@ -363,7 +363,12 @@ impl AuditStore {
         // MCP 与 Actions 共用同一捕获和结果分类链路，防止两个入口产生不同统计口径。
         let details = capture_pair(args, output, config.detail_limit_bytes)?;
         let response = grep_outcome::classify(
-            &self.grep_sessions, workspace_id, &request.transport, tool_name, args, output,
+            &self.grep_sessions,
+            workspace_id,
+            &request.transport,
+            tool_name,
+            args,
+            output,
         );
         // command 是输入参数的派生展示；输入正文未保存或已截断时不得单独保留完整命令。
         let command = details
@@ -1114,7 +1119,10 @@ mod tests {
         assert!(store.config().expect("config").http_log_enabled);
         assert_eq!(store.config().expect("config").http_log_retention_days, 30);
         assert!(store.config().expect("config").tool_audit_enabled);
-        assert_eq!(store.config().expect("config").tool_audit_retention_days, 30);
+        assert_eq!(
+            store.config().expect("config").tool_audit_retention_days,
+            30
+        );
         let mut config = store.config().expect("config");
         config.detail_limit_bytes = 0;
         store.set_config(config).expect("set config");
@@ -1178,10 +1186,7 @@ mod tests {
             .query(&AuditQuery::default())
             .expect("query")
             .is_empty());
-        assert_eq!(
-            store.config().expect("config").http_log_retention_days,
-            7
-        );
+        assert_eq!(store.config().expect("config").http_log_retention_days, 7);
     }
 
     #[test]
@@ -1604,7 +1609,12 @@ mod tests {
                 .expect("record");
         }
 
-        assert_eq!(store.remove_workspace_records("profile-a").expect("remove rows"), 1);
+        assert_eq!(
+            store
+                .remove_workspace_records("profile-a")
+                .expect("remove rows"),
+            1
+        );
         let records = store.query(&AuditQuery::default()).expect("query");
         assert_eq!(records.len(), 2);
         assert!(records

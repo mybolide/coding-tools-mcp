@@ -189,13 +189,13 @@ button {
 
 .tx-sidebar-footer {
   flex-shrink: 0;
-  padding: 12px 10px 14px;
+  padding: 8px 10px 12px;
   border-top: 1px solid rgba(255, 255, 255, 0.06);
   background: rgba(0, 0, 0, 0.12);
 }
 
 .tx-app-meta {
-  margin: 10px 6px 0;
+  margin: 8px 6px 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -335,16 +335,85 @@ button {
   color: #fff;
 }
 
+.tx-settings-toggle {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: #93a1bd;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--duration-fast) ease, color var(--duration-fast) ease,
+    border-color var(--duration-fast) ease;
+}
+
+.tx-settings-toggle:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: #dce6f8;
+}
+
+.tx-settings-toggle.has-active {
+  background: linear-gradient(90deg, rgba(79, 134, 255, 0.16), rgba(124, 92, 255, 0.08));
+  border-color: rgba(120, 150, 255, 0.16);
+  color: #fff;
+}
+
+.tx-settings-toggle__main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tx-settings-active-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(79, 134, 255, 0.22);
+  color: #cfe0ff;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tx-settings-chevron {
+  flex-shrink: 0;
+  color: #7a88aa;
+  transform: rotate(-90deg);
+  transition: transform 0.18s var(--ease-out), color var(--duration-fast) ease;
+}
+
+.tx-settings-chevron.open {
+  transform: rotate(0deg);
+  color: #b8c6e3;
+}
+
+.tx-settings-nav {
+  margin-top: 4px;
+  padding-left: 8px;
+  display: grid;
+  gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
 .tx-settings-link {
   display: block;
   width: 100%;
-  padding: 10px 12px;
-  border: none;
-  border-radius: 12px;
+  padding: 7px 11px;
+  border: 1px solid transparent;
+  border-radius: 9px;
   background: transparent;
   color: #93a1bd;
   text-align: left;
-  font-size: 14px;
+  font-size: 13px;
   cursor: pointer;
   transition: all var(--duration-fast) ease;
 }
@@ -356,7 +425,7 @@ button {
 
 .tx-settings-link.active {
   background: linear-gradient(90deg, rgba(79, 134, 255, 0.16), rgba(124, 92, 255, 0.08));
-  border: 1px solid rgba(120, 150, 255, 0.14);
+  border-color: rgba(120, 150, 255, 0.14);
   color: #fff;
   font-weight: 600;
 }

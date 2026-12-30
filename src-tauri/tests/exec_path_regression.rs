@@ -13,7 +13,7 @@ fn run(ctx: &ToolContext, cmd: String, cwd: &Path) -> Value {
     call_tool(
         ctx,
         "exec_command",
-        &json!({"cmd": cmd, "workdir": cwd, "yield_time_ms": 1000}),
+        &json!({"cmd": cmd, "workdir": cwd, "timeout_ms": 60000, "yield_time_ms": 30000}),
     )
 }
 
@@ -94,7 +94,11 @@ fn nonzero_and_running_commands_do_not_receive_a_success_hint() {
     let out = call_tool(
         &ctx,
         "exec_command",
-        &json!({"cmd": format!("{PYTHON} -c \"import sys; sys.exit(7)\"")}),
+        &json!({
+            "cmd": format!("{PYTHON} -c \"import sys; sys.exit(7)\""),
+            "timeout_ms": 60000,
+            "yield_time_ms": 30000
+        }),
     );
     assert_eq!(out["ok"], true, "{out}");
     assert_eq!(out["command_ok"], false);
@@ -130,7 +134,17 @@ fn venv_entry_keeps_its_environment_and_versioned_python_is_allowed() {
     let bin = dir.path().join("venv/bin");
     std::fs::create_dir_all(&base).unwrap();
     std::fs::create_dir_all(&bin).unwrap();
-    let python = which::which(PYTHON).unwrap();
+    // Resolve `sys.executable` just like `python3 -m venv` does: on macOS
+    // `/usr/bin/python3` is an xcrun shim that overwrites argv[0], whereas the
+    // real framework binary honors `venv/pyvenv.cfg` via symlinked `python`.
+    let python = std::process::Command::new(PYTHON)
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| which::which(PYTHON).unwrap());
     let versioned = base.join("python3.13");
     symlink(python, &versioned).unwrap();
     // A minimal pyvenv.cfg is sufficient to observe the invocation identity.

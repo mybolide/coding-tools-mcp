@@ -189,7 +189,7 @@ pub fn call_tool(ctx: &ToolContext, name: &str, args: &Value) -> Value {
         && output.get("ok") == Some(&Value::Bool(true))
     {
         let hint = if output.get("status").and_then(Value::as_str) == Some("running") {
-            "命令仍在运行；使用 session_id 调用 write_stdin（chars 为空）等待完成；使用 output_refs 调用 read_output 读取输出。"
+            "命令仍在运行；优先使用 output_refs 调用只读的 read_output（传入 wait_ms 等待完成）读取输出与退出状态，仅在需要向交互式 session_id 输入内容时调用 write_stdin。"
         } else if output.get("command_ok") == Some(&Value::Bool(false)) {
             "命令未成功；请检查 stderr、exit_code 或调整参数后重试。"
         } else {
@@ -315,6 +315,20 @@ fn apply_default_cwd(ctx: &ToolContext, name: &str, args: &Value) -> Value {
         "read_file" | "search_text" | "grep_text" | "grep" | "git_blame" | "view_image" => {
             if let Some(path) = effective.get("path").and_then(Value::as_str) {
                 effective["path"] = Value::String(prefix_relative_path(&base, path));
+            }
+            if name == "read_file" {
+                if let Some(paths) = effective.get("paths").and_then(Value::as_array).cloned() {
+                    effective["paths"] = Value::Array(
+                        paths
+                            .iter()
+                            .map(|item| {
+                                item.as_str()
+                                    .map(|value| Value::String(prefix_relative_path(&base, value)))
+                                    .unwrap_or_else(|| item.clone())
+                            })
+                            .collect(),
+                    );
+                }
             }
         }
         "git_diff" => {

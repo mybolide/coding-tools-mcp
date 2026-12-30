@@ -6,9 +6,9 @@ use serde_json::Value;
 use crate::tools::workspace::Workspace;
 use crate::workspace::ActionsConfig;
 
-use super::registry::is_allowed_tool;
 use super::command_line::split_command;
 use super::exec_paths::{contains_external_path, resolve_workdir};
+use super::registry::is_allowed_tool;
 
 static NETWORK_COMMAND_PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
 static DANGEROUS_COMMAND_PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -230,7 +230,8 @@ pub fn validate_command_for_workspace(
         if let Some(workdir) = arguments.get(key).and_then(Value::as_str) {
             let path = Path::new(workdir);
             if path.components().any(|part| part == Component::ParentDir)
-                || (path.is_absolute() && workspace.is_none()) {
+                || (path.is_absolute() && workspace.is_none())
+            {
                 return Err(PolicyError(
                     "workdir must stay inside the configured workspace".into(),
                 ));
@@ -241,7 +242,9 @@ pub fn validate_command_for_workspace(
         }
     }
     let parts = split_command(command).map_err(|message| PolicyError(message.into()))?;
-    if parts.is_empty() { return Err(PolicyError("Empty command".into())); }
+    if parts.is_empty() {
+        return Err(PolicyError("Empty command".into()));
+    }
     if has_forbidden_shell_syntax(command) {
         return Err(PolicyError(
             "Shell chaining, redirection and expansion are not allowed".into(),
@@ -260,7 +263,9 @@ pub fn validate_command_for_workspace(
             "PROTECTED_REPOSITORY_ASSET: 禁止删除或递归清空 .git/.github".into(),
         ));
     }
-    if interpreter_mutation_pattern().is_match(command) && contains_external_path(&parts[1..], workspace) {
+    if interpreter_mutation_pattern().is_match(command)
+        && contains_external_path(&parts[1..], workspace)
+    {
         return Err(PolicyError(
             "WORKSPACE_PATH_PROTECTED: workspace scope 禁止通过子进程写入 Workspace 外部路径"
                 .into(),
@@ -342,12 +347,19 @@ pub(super) fn is_allowlisted_executable_path(policy: &PolicySettings, candidate:
 }
 
 pub(super) fn is_allowlisted_program(policy: &PolicySettings, name: &str) -> bool {
-    let name = name.strip_suffix(".exe").or_else(|| name.strip_suffix(".cmd"))
-        .or_else(|| name.strip_suffix(".bat")).unwrap_or(name);
-    policy.allowed_commands.contains(name) || name.strip_prefix("python3.").is_some_and(|version| {
-        !version.is_empty() && version.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-            && policy.allowed_commands.contains("python3")
-    })
+    let name = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".cmd"))
+        .or_else(|| name.strip_suffix(".bat"))
+        .unwrap_or(name);
+    policy.allowed_commands.contains(name)
+        || name.strip_prefix("python3.").is_some_and(|version| {
+            !version.is_empty()
+                && version
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                && policy.allowed_commands.contains("python3")
+        })
 }
 
 fn workspace_local_entry_exists(
@@ -470,7 +482,6 @@ fn interpreter_mutation_pattern() -> &'static regex::Regex {
         .expect("valid regex")
     })
 }
-
 
 fn command_targets_protected_repository_asset(command: &str) -> bool {
     let normalized_command = command.to_ascii_lowercase().replace('\\', "/");

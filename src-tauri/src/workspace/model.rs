@@ -88,7 +88,11 @@ pub struct UpstreamMcpConfig {
     pub name: String,
     #[serde(default)]
     pub enabled: bool,
-    #[serde(rename = "type", alias = "transport", default = "default_upstream_transport")]
+    #[serde(
+        rename = "type",
+        alias = "transport",
+        default = "default_upstream_transport"
+    )]
     pub transport: String,
     #[serde(default)]
     pub command: String,
@@ -220,7 +224,7 @@ fn default_actions_port() -> u16 {
 }
 
 fn default_tool_profile() -> String {
-    "core".to_string()
+    "advanced".to_string()
 }
 
 fn default_permission_mode() -> String {
@@ -354,20 +358,29 @@ pub fn validate_upstream_mcps(configs: &[UpstreamMcpConfig]) -> Result<(), Strin
             ));
         }
         if config.enabled && !prefixes.insert(config.tool_prefix.as_str()) {
-            return Err(format!("已启用的本地 MCP 工具前缀重复：{}", config.tool_prefix));
+            return Err(format!(
+                "已启用的本地 MCP 工具前缀重复：{}",
+                config.tool_prefix
+            ));
         }
         let mut allowed = HashSet::new();
         for tool in &config.allowed_tools {
             let trimmed = tool.trim();
             if trimmed.is_empty() || !allowed.insert(trimmed) {
-                return Err(format!("本地 MCP「{}」的工具白名单包含重复或空名称", config.name));
+                return Err(format!(
+                    "本地 MCP「{}」的工具白名单包含重复或空名称",
+                    config.name
+                ));
             }
         }
         let mut disabled = HashSet::new();
         for tool in &config.disabled_tools {
             let trimmed = tool.trim();
             if trimmed.is_empty() || !disabled.insert(trimmed) {
-                return Err(format!("本地 MCP「{}」的关闭工具列表包含重复或空名称", config.name));
+                return Err(format!(
+                    "本地 MCP「{}」的关闭工具列表包含重复或空名称",
+                    config.name
+                ));
             }
         }
         for (key, value) in &config.env {
@@ -545,6 +558,26 @@ impl WorkspaceProfile {
     }
 }
 
+fn computed_public_url(
+    tunnel_type: &str,
+    frp_server: &str,
+    frp_subdomain: &str,
+    public_url: &str,
+    frp_profile_id: &str,
+    settings: &AppSettings,
+) -> String {
+    if tunnel_type == "frp" {
+        let server = settings
+            .find_frp_profile(frp_profile_id)
+            .map(|profile| profile.server.as_str())
+            .unwrap_or(frp_server);
+        if !server.is_empty() && !frp_subdomain.is_empty() {
+            return format!("https://{frp_subdomain}.{server}");
+        }
+    }
+    public_url.trim_end_matches('/').to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{validate_upstream_mcps, UpstreamMcpConfig};
@@ -577,7 +610,9 @@ mod tests {
         config.transport = "streamableHttp".into();
         config.command.clear();
         config.url = "https://127.0.0.1:3000/mcp".into();
-        config.headers.insert("Authorization".into(), "Bearer token".into());
+        config
+            .headers
+            .insert("Authorization".into(), "Bearer token".into());
         assert!(validate_upstream_mcps(&[config]).is_ok());
     }
 
@@ -607,7 +642,10 @@ mod tests {
 
     #[test]
     fn upstream_public_name_is_namespaced() {
-        assert_eq!(example_upstream().public_tool_name("status"), "example__status");
+        assert_eq!(
+            example_upstream().public_tool_name("status"),
+            "example__status"
+        );
     }
 
     #[test]
@@ -633,24 +671,4 @@ mod tests {
         assert!(config.exposes_tool("status"));
         assert!(!config.exposes_tool("build"));
     }
-}
-
-fn computed_public_url(
-    tunnel_type: &str,
-    frp_server: &str,
-    frp_subdomain: &str,
-    public_url: &str,
-    frp_profile_id: &str,
-    settings: &AppSettings,
-) -> String {
-    if tunnel_type == "frp" {
-        let server = settings
-            .find_frp_profile(frp_profile_id)
-            .map(|profile| profile.server.as_str())
-            .unwrap_or(frp_server);
-        if !server.is_empty() && !frp_subdomain.is_empty() {
-            return format!("https://{frp_subdomain}.{server}");
-        }
-    }
-    public_url.trim_end_matches('/').to_string()
 }

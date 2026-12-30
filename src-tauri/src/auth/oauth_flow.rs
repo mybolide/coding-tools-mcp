@@ -2,7 +2,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
+use axum::http::{
+    header::{AUTHORIZATION, WWW_AUTHENTICATE},
+    HeaderMap, HeaderValue, StatusCode,
+};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
@@ -87,24 +90,42 @@ impl OAuthRuntime {
     }
 }
 
+fn oauth_unauthorized(server_url: &str, message: &'static str) -> Response {
+    let base = server_url.trim_end_matches('/');
+    let challenge = format!(
+        "Bearer realm=\"coding-tools-mcp\", resource_metadata=\"{base}/.well-known/oauth-protected-resource\""
+    );
+    let mut response = (StatusCode::UNAUTHORIZED, message).into_response();
+    if let Ok(value) = HeaderValue::from_str(&challenge) {
+        response.headers_mut().insert(WWW_AUTHENTICATE, value);
+    }
+    response
+}
+
 pub fn verify_oauth_bearer_header(
     headers: &HeaderMap,
     oauth: &OAuthRuntime,
     server_url: &str,
 ) -> Option<Response> {
     let Some(header_value) = headers.get(AUTHORIZATION) else {
-        return Some((StatusCode::UNAUTHORIZED, "Missing Authorization header").into_response());
+        return Some(oauth_unauthorized(
+            server_url,
+            "Missing Authorization header",
+        ));
     };
     let Ok(header_str) = header_value.to_str() else {
-        return Some((StatusCode::UNAUTHORIZED, "Invalid Authorization header").into_response());
+        return Some(oauth_unauthorized(
+            server_url,
+            "Invalid Authorization header",
+        ));
     };
     let Some(token) = header_str.strip_prefix("Bearer ").map(str::trim) else {
-        return Some((StatusCode::UNAUTHORIZED, "Invalid bearer token").into_response());
+        return Some(oauth_unauthorized(server_url, "Invalid bearer token"));
     };
     if oauth.verify_access_token(token, server_url) {
         None
     } else {
-        Some((StatusCode::UNAUTHORIZED, "Invalid bearer token").into_response())
+        Some(oauth_unauthorized(server_url, "Invalid bearer token"))
     }
 }
 
@@ -234,7 +255,11 @@ pub fn authorize_post(oauth: &OAuthRuntime, form: AuthorizeForm, server_url: &st
     if !form.state.is_empty() {
         qs.push_str(&format!("&state={}", urlencoding_encode(&form.state)));
     }
-    let sep = if form.redirect_uri.contains('?') { '&' } else { '?' };
+    let sep = if form.redirect_uri.contains('?') {
+        '&'
+    } else {
+        '?'
+    };
     // 授权页面通过 POST 表单提交，但客户端回调必须使用 GET。
     // 307 会保留 POST 并把表单体转发到 ChatGPT connector，导致 Bad Request。
     Redirect::to(&format!("{}{}{}", form.redirect_uri, sep, qs)).into_response()
@@ -247,7 +272,10 @@ pub fn token_exchange(
     server_url: &str,
 ) -> Response {
     if form.grant_type != "authorization_code" {
-        return token_error("unsupported_grant_type", "Only authorization_code is supported");
+        return token_error(
+            "unsupported_grant_type",
+            "Only authorization_code is supported",
+        );
     }
 
     if let Some((id, secret)) = basic_auth_credentials(headers) {
@@ -279,7 +307,10 @@ pub fn token_exchange(
         pending.remove(&form.code)
     };
     let Some(code_data) = code_data else {
-        return token_error("invalid_grant", "Unknown or already-used authorization code");
+        return token_error(
+            "invalid_grant",
+            "Unknown or already-used authorization code",
+        );
     };
     if unix_now() > code_data.expires_at {
         return token_error("invalid_grant", "Authorization code expired");
@@ -503,5 +534,25 @@ mod tests {
         let verifier = "dBjftJeZ4CVP-mB92Kpru-AEJvkQlLgi3ThpmQ45N_Xyo";
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         assert!(verify_pkce(verifier, &challenge));
+    }
+
+    #[test]
+    fn unauthorized_oauth_response_advertises_protected_resource_metadata() {
+        let origin = format!("{}://127.0.0.1:28766", "http");
+        let oauth = OAuthRuntime::new(
+            origin.clone(),
+            "chatgpt-client-test".into(),
+            None,
+            "test-password".into(),
+            "token-signing-secret".into(),
+        );
+        let trailing = format!("{origin}/");
+        let response = verify_oauth_bearer_header(&HeaderMap::new(), &oauth, &trailing)
+            .expect("unauthorized response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let expected = format!(
+            "Bearer realm=\"coding-tools-mcp\", resource_metadata=\"{origin}/.well-known/oauth-protected-resource\""
+        );
+        assert_eq!(response.headers()[WWW_AUTHENTICATE], expected);
     }
 }

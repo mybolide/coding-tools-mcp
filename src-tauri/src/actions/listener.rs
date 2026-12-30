@@ -14,11 +14,11 @@ use serde_json::{json, Value};
 use tokio::sync::{oneshot, Mutex, RwLock};
 use tower_http::cors::CorsLayer;
 
+use crate::audit::request_context_from_headers;
 use crate::auth::{
     authorization_server_metadata, authorize_get, authorize_post, external_base_url,
     token_exchange, AuthorizeForm, AuthorizeParams, OAuthRuntime, TokenForm,
 };
-use crate::audit::request_context_from_headers;
 use crate::tools::{self, is_allowed_tool, policy::PolicySettings, wrap_tool_result, ToolContext};
 use crate::tunnel::append_profile_log;
 
@@ -68,11 +68,7 @@ pub fn spawn_listener(
 
     let configured_public_url = public_base_url.trim().to_string();
     let oauth = if auth_type == "oauth" {
-        let oauth_base = external_base_url(
-            &HeaderMap::new(),
-            actions_port,
-            &configured_public_url,
-        );
+        let oauth_base = external_base_url(&HeaderMap::new(), actions_port, &configured_public_url);
         Some(Arc::new(OAuthRuntime::new(
             oauth_base,
             oauth_client_id,
@@ -138,16 +134,19 @@ async fn serve(
     let workspace = tools::Workspace::new(workspace_path.clone()).map_err(|e| e.message())?;
     // 在 ToolContext 进入 Arc 前绑定审计库与 profile_id，使所有 Actions 路由共享同一工作区身份；
     // with_audit 初始化失败时仅关闭审计，不阻断服务启动。
-    let ctx = Arc::new(ToolContext::from_workspace(
-        workspace,
-        crate::workspace::AuthConfig {
-            auth_type: auth_type.clone(),
-            ..crate::workspace::AuthConfig::default()
-        },
-        policy.clone(),
-        "full".into(),
-        policy.permission_mode.clone(),
-    ).with_audit(profile_id.to_string()));
+    let ctx = Arc::new(
+        ToolContext::from_workspace(
+            workspace,
+            crate::workspace::AuthConfig {
+                auth_type: auth_type.clone(),
+                ..crate::workspace::AuthConfig::default()
+            },
+            policy.clone(),
+            "full".into(),
+            policy.permission_mode.clone(),
+        )
+        .with_audit(profile_id.to_string()),
+    );
     let tools: Vec<Value> = tools::list_tools()
         .into_iter()
         .filter(|tool| {
@@ -204,7 +203,10 @@ async fn serve(
             "/.well-known/oauth-authorization-server",
             get(oauth_authorization_server_metadata),
         )
-        .route("/oauth/authorize", get(oauth_authorize_get).post(oauth_authorize_post))
+        .route(
+            "/oauth/authorize",
+            get(oauth_authorize_get).post(oauth_authorize_post),
+        )
         .route("/oauth/token", post(oauth_token_post))
         .merge(protected)
         .with_state(state)
@@ -333,12 +335,7 @@ async fn oauth_token_post(
         )
             .into_response();
     };
-    token_exchange(
-        oauth,
-        &headers,
-        form,
-        &resolve_oauth_base(&state, &headers),
-    )
+    token_exchange(oauth, &headers, form, &resolve_oauth_base(&state, &headers))
 }
 
 fn oauth_not_configured() -> Response {
@@ -392,11 +389,7 @@ async fn execute_action(
             "ACTION_NOT_EXPOSED",
             &message,
         );
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "detail": message })),
-        )
-            .into_response();
+        return (StatusCode::BAD_REQUEST, Json(json!({ "detail": message }))).into_response();
     }
 
     let structured = if tools::registry::MUTATING_TOOLS.contains(&tool_name.as_str()) {

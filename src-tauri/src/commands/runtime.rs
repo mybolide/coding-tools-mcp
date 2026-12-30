@@ -1,7 +1,7 @@
 use tauri::State;
 
-use std::sync::LazyLock;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use tokio::sync::Mutex as AsyncMutex;
@@ -135,16 +135,17 @@ async fn start_mcp_service(state: &AppState, id: &str) -> AppResult<RuntimeStatu
         return mcp_start_failure(state, &profile, error.to_string());
     }
     let core_tools = crate::tools::registry::exposed_tool_names(&profile.runtime.tool_profile);
-    let upstream = match UpstreamMcpManager::start(&profile.runtime.upstream_mcps, &core_tools).await {
-        Ok(upstream) => Arc::new(upstream),
-        Err(error) => {
-            let message = format!("本地 MCP 上游初始化失败：{error}");
-            return mcp_start_failure(state, &profile, message);
-        }
-    };
-    let started = match state.with_runtime(|runtime| {
-        runtime.start_prepared_mcp(&profile, upstream.clone())
-    }) {
+    let upstream =
+        match UpstreamMcpManager::start(&profile.runtime.upstream_mcps, &core_tools).await {
+            Ok(upstream) => Arc::new(upstream),
+            Err(error) => {
+                let message = format!("本地 MCP 上游初始化失败：{error}");
+                return mcp_start_failure(state, &profile, message);
+            }
+        };
+    let started = match state
+        .with_runtime(|runtime| runtime.start_prepared_mcp(&profile, upstream.clone()))
+    {
         Ok(status) => status,
         Err(error) => {
             upstream.shutdown().await;
@@ -155,6 +156,7 @@ async fn start_mcp_service(state: &AppState, id: &str) -> AppResult<RuntimeStatu
         upstream.shutdown().await;
         return Ok(started);
     }
+    let _ = state.with_workspaces(|store| store.set_mcp_workspace_active(id, true));
     sync_tunnel_routes_from_runtime(state).await?;
 
     match maybe_start_for_runtime(&profile, TunnelServiceKind::Mcp).await {
@@ -194,6 +196,7 @@ async fn start_actions_service(state: &AppState, id: &str) -> AppResult<RuntimeS
     let profile = profile_by_id(state, id)?;
     ensure_port_available(profile.actions.local_port, "本地 Actions").await?;
     state.with_runtime(|runtime| runtime.start_actions(&profile))?;
+    let _ = state.with_workspaces(|store| store.set_actions_workspace_active(id, true));
     sync_tunnel_routes_from_runtime(state).await?;
 
     match maybe_start_for_runtime(&profile, TunnelServiceKind::Actions).await {
@@ -215,14 +218,9 @@ async fn start_actions_service(state: &AppState, id: &str) -> AppResult<RuntimeS
 }
 
 /// Async stop→start for MCP. Used by the Tauri command and secret-change hooks.
-pub(crate) async fn restart_mcp_by_id(
-    state: &AppState,
-    id: &str,
-) -> AppResult<RuntimeStatusDto> {
+pub(crate) async fn restart_mcp_by_id(state: &AppState, id: &str) -> AppResult<RuntimeStatusDto> {
     let _guard = RESTART_GATE.lock().await;
-    let was_running = state.with_runtime(|runtime| {
-        Ok(runtime.is_running(id, ServiceKind::Mcp))
-    })?;
+    let was_running = state.with_runtime(|runtime| Ok(runtime.is_running(id, ServiceKind::Mcp)))?;
     if was_running {
         let _ = stop_mcp_service(state, id).await?;
     }
@@ -235,9 +233,8 @@ pub(crate) async fn restart_actions_by_id(
     id: &str,
 ) -> AppResult<RuntimeStatusDto> {
     let _guard = RESTART_GATE.lock().await;
-    let was_running = state.with_runtime(|runtime| {
-        Ok(runtime.is_running(id, ServiceKind::Actions))
-    })?;
+    let was_running =
+        state.with_runtime(|runtime| Ok(runtime.is_running(id, ServiceKind::Actions)))?;
     if was_running {
         let _ = stop_actions_service(state, id).await?;
     }
@@ -251,6 +248,7 @@ pub async fn start_runtime(state: State<'_, AppState>, id: String) -> AppResult<
 
 #[tauri::command]
 pub async fn stop_runtime(state: State<'_, AppState>, id: String) -> AppResult<RuntimeStatusDto> {
+    let _ = state.with_workspaces(|store| store.set_mcp_workspace_active(&id, false));
     stop_mcp_service(&state, &id).await
 }
 
@@ -276,7 +274,49 @@ pub async fn stop_actions_runtime(
     state: State<'_, AppState>,
     id: String,
 ) -> AppResult<RuntimeStatusDto> {
+    let _ = state.with_workspaces(|store| store.set_actions_workspace_active(&id, false));
     stop_actions_service(&state, &id).await
+}
+
+/// Restore MCP and Actions listeners (plus configured tunnels) that were active
+/// before the application restarted or upgraded.
+pub async fn restore_active_runtimes_on_startup(app: &tauri::AppHandle) {
+    use std::collections::HashSet;
+    use tauri::{Emitter, Manager};
+
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let Ok((mcp_ids, actions_ids)) = state.with_workspaces(|store| {
+        let valid: HashSet<String> = store.list().iter().map(|p| p.id.clone()).collect();
+        let mcp = store
+            .active_mcp_workspace_ids()
+            .into_iter()
+            .filter(|id| valid.contains(id))
+            .collect::<Vec<_>>();
+        let actions = store
+            .active_actions_workspace_ids()
+            .into_iter()
+            .filter(|id| valid.contains(id))
+            .collect::<Vec<_>>();
+        Ok((mcp, actions))
+    }) else {
+        return;
+    };
+
+    for id in mcp_ids {
+        if let Err(error) = start_mcp_service(&state, &id).await {
+            eprintln!("restore mcp runtime {id} failed: {error}");
+        }
+        let _ = app.emit("runtimes-restored", &id);
+    }
+
+    for id in actions_ids {
+        if let Err(error) = start_actions_service(&state, &id).await {
+            eprintln!("restore actions runtime {id} failed: {error}");
+        }
+        let _ = app.emit("runtimes-restored", &id);
+    }
 }
 
 #[tauri::command]

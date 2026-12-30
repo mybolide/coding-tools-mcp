@@ -1,8 +1,8 @@
 mod command_line;
-mod exec_paths;
 pub mod context;
 pub mod dispatch;
 pub mod exec;
+mod exec_paths;
 pub mod file;
 pub mod git;
 pub mod history;

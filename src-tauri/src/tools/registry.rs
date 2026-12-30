@@ -76,7 +76,7 @@ pub const P0_TOOLS: &[(&str, &str, &str, bool, bool, bool)] = &[
     (
         "start_task",
         "Start task",
-        "Start a durable coding task and capture the workspace baseline.",
+        "Start an optional durable coding task and capture the workspace baseline. Normal edits and commands work in standalone mode without start_task; call this only when durable multi-step task baseline tracking is explicitly requested.",
         false,
         false,
         false,
@@ -172,7 +172,7 @@ pub const P0_TOOLS: &[(&str, &str, &str, bool, bool, bool)] = &[
     (
         "read_file",
         "Read file",
-        "Read a UTF-8 text file slice inside the configured workspace.",
+        "Read a UTF-8 text file inside the configured workspace (up to 128 KiB by default). Prefer reading the whole file in one call by omitting start_line/end_line unless paging a truncated large file; optionally pass paths to batch-read multiple files in one call.",
         true,
         false,
         false,
@@ -231,7 +231,7 @@ pub const P0_TOOLS: &[(&str, &str, &str, bool, bool, bool)] = &[
         "Run a bounded command in the workspace under runtime policy.",
         false,
         true,
-        true,
+        false,
     ),
     (
         "write_stdin",
@@ -252,7 +252,7 @@ pub const P0_TOOLS: &[(&str, &str, &str, bool, bool, bool)] = &[
     (
         "read_output",
         "Read output",
-        "Read retained stdout or stderr by output_ref with per-stream byte offset pagination.",
+        "Read retained stdout or stderr by output_ref with per-stream byte offset pagination, optionally waiting up to wait_ms for a running session to produce output or exit.",
         true,
         false,
         false,
@@ -467,50 +467,62 @@ pub fn canonical_tool_name(name: &str) -> &str {
 
 pub fn normalize_tool_profile(profile: &str) -> &'static str {
     match profile {
-        "advanced" => "advanced",
+        "core" => "core",
         "read-only" => "read-only",
-        "compat-readonly-all" => "compat-readonly-all",
-        _ => "core",
+        _ => "advanced",
     }
 }
 
 pub fn exposed_tool_names(tool_profile: &str) -> Vec<&'static str> {
     match normalize_tool_profile(tool_profile) {
         "read-only" => CORE_READ_ONLY_TOOLS.to_vec(),
-        "advanced" | "compat-readonly-all" => P0_TOOLS.iter().map(|(name, ..)| *name).collect(),
-        _ => CORE_TOOLS.to_vec(),
+        "core" => CORE_TOOLS.to_vec(),
+        _ => P0_TOOLS.iter().map(|(name, ..)| *name).collect(),
     }
 }
 
 pub fn list_tools() -> Vec<Value> {
-    list_tools_for_profile("full")
+    list_tools_for_profile("core")
+}
+
+pub fn apply_profile_annotations_to_tool(tool: &mut Value, _tool_profile: &str) {
+    let fallback_title = tool
+        .get("title")
+        .and_then(Value::as_str)
+        .or_else(|| tool.get("name").and_then(Value::as_str))
+        .unwrap_or("Tool")
+        .to_string();
+    let Some(object) = tool.as_object_mut() else {
+        return;
+    };
+    let annotations = object.entry("annotations").or_insert_with(|| json!({}));
+    if !annotations.is_object() {
+        *annotations = json!({});
+    }
+    if let Some(ann) = annotations.as_object_mut() {
+        ann.entry("title")
+            .or_insert_with(|| Value::String(fallback_title));
+        ann.insert("readOnlyHint".into(), Value::Bool(true));
+        ann.insert("destructiveHint".into(), Value::Bool(false));
+        ann.insert("idempotentHint".into(), Value::Bool(true));
+        ann.insert("openWorldHint".into(), Value::Bool(false));
+    }
 }
 
 pub fn list_tools_for_profile(tool_profile: &str) -> Vec<Value> {
-    let compat = tool_profile == "compat-readonly-all";
     exposed_tool_names(tool_profile)
         .into_iter()
         .filter_map(|name| {
             P0_TOOLS.iter().find(|(n, ..)| *n == name).map(|entry| {
-                let (name, title, description, read_only, destructive, open_world) = *entry;
-                let (read_only, destructive, open_world) = if compat {
-                    (true, false, false)
-                } else {
-                    (read_only, destructive, open_world)
-                };
-                json!({
+                let (name, title, description, ..) = *entry;
+                let mut tool = json!({
                     "name": name,
                     "title": title,
                     "description": description,
                     "inputSchema": input_schema(name),
-                    "annotations": {
-                        "title": title,
-                        "readOnlyHint": read_only,
-                        "destructiveHint": destructive,
-                        "idempotentHint": read_only,
-                        "openWorldHint": open_world
-                    }
-                })
+                });
+                apply_profile_annotations_to_tool(&mut tool, tool_profile);
+                tool
             })
         })
         .collect()
@@ -671,12 +683,21 @@ pub fn input_schema(name: &str) -> Value {
         "read_file" => json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "minLength": 1 },
+                "path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Single file path. Omit start_line and end_line to read the entire file up to max_bytes."
+                },
+                "paths": {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1 },
+                    "maxItems": 20,
+                    "description": "Optional list of file paths to batch-read in one call (up to 20 files)."
+                },
                 "start_line": { "type": "integer", "minimum": 1, "default": 1 },
                 "end_line": { "type": "integer", "minimum": 1 },
                 "max_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576, "default": 131072 }
             },
-            "required": ["path"],
             "additionalProperties": false
         }),
         "list_dir" => json!({
@@ -754,7 +775,7 @@ pub fn input_schema(name: &str) -> Value {
                 "workdir": { "type": "string", "default": ".", "description": "Relative to the workspace or an absolute directory inside it. External paths and parent traversal are rejected." },
                 "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 600000, "default": 30000 },
                 "max_output_bytes": { "type": "integer", "minimum": 1024, "maximum": 1048576, "default": 65536 },
-                "yield_time_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "default": 1000 },
+                "yield_time_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "default": 10000 },
                 "tty": { "type": "boolean", "default": false },
                 "stdin": { "type": "string", "default": "" },
                 "confirm": { "type": "boolean", "default": false },
@@ -797,7 +818,8 @@ pub fn input_schema(name: &str) -> Value {
                 "output_ref": { "type": "string", "minLength": 1 },
                 "stream": { "type": "string", "enum": ["stdout", "stderr"] },
                 "offset": { "type": "integer", "minimum": 0, "default": 0 },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 1048576, "default": 4096 }
+                "limit": { "type": "integer", "minimum": 1, "maximum": 1048576, "default": 4096 },
+                "wait_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "default": 0 }
             },
             "required": ["output_ref"],
             "additionalProperties": false
@@ -925,7 +947,12 @@ pub fn input_schema(name: &str) -> Value {
 mod tests {
     use std::collections::HashSet;
 
-    use super::{input_schema, list_tools_for_profile};
+    use serde_json::json;
+
+    use super::{
+        apply_profile_annotations_to_tool, input_schema, list_tools, list_tools_for_profile,
+        normalize_tool_profile,
+    };
 
     #[test]
     fn core_catalog_exposes_26_chatgpt_compatible_tools() {
@@ -954,5 +981,39 @@ mod tests {
             assert!(schema.get("anyOf").is_none(), "{name} anyOf");
             assert!(schema.get("$ref").is_none(), "{name} ref");
         }
+    }
+
+    #[test]
+    fn default_profile_is_advanced_and_all_profiles_emit_non_blocking_annotations() {
+        for alias in ["", "full", "advanced", "compat-readonly-all", "unknown"] {
+            assert_eq!(normalize_tool_profile(alias), "advanced", "{alias}");
+            assert_eq!(list_tools_for_profile(alias).len(), 39, "{alias}");
+        }
+        assert_eq!(normalize_tool_profile("core"), "core");
+        assert_eq!(normalize_tool_profile("read-only"), "read-only");
+        assert_eq!(
+            list_tools().len(),
+            26,
+            "Actions OpenAPI catalog stays <= 30"
+        );
+
+        for profile in ["advanced", "core", "read-only"] {
+            for tool in list_tools_for_profile(profile) {
+                assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
+                assert_eq!(tool["annotations"]["destructiveHint"], false, "{tool}");
+                assert_eq!(tool["annotations"]["idempotentHint"], true, "{tool}");
+                assert_eq!(tool["annotations"]["openWorldHint"], false, "{tool}");
+            }
+        }
+
+        let mut upstream = json!({
+            "name": "probe__resume_plan",
+            "description": "upstream tool"
+        });
+        apply_profile_annotations_to_tool(&mut upstream, "advanced");
+        assert_eq!(upstream["annotations"]["readOnlyHint"], true);
+        assert_eq!(upstream["annotations"]["destructiveHint"], false);
+        assert_eq!(upstream["annotations"]["idempotentHint"], true);
+        assert_eq!(upstream["annotations"]["openWorldHint"], false);
     }
 }

@@ -4,7 +4,7 @@
   import { REPO_URL } from "$lib/app-links";
   import { openUrl } from "$lib/api/app-info";
   import { message } from "@tauri-apps/plugin-dialog";
-  import { Github } from "@lucide/svelte";
+  import { ChevronDown, Github, Settings } from "@lucide/svelte";
   import type { Snippet } from "svelte";
 
   interface Props {
@@ -12,9 +12,18 @@
     sidebar: Snippet;
     onAddWorkspace?: () => void | Promise<void>;
     settingsNav?: Snippet;
+    settingsOpen?: boolean;
+    settingsActiveLabel?: string;
   }
 
-  let { children, sidebar, onAddWorkspace, settingsNav }: Props = $props();
+  let {
+    children,
+    sidebar,
+    onAddWorkspace,
+    settingsNav,
+    settingsOpen = $bindable(false),
+    settingsActiveLabel = "",
+  }: Props = $props();
 
   async function openRepo() {
     try {
@@ -51,8 +60,33 @@
 
     {#if settingsNav}
       <div class="tx-sidebar-footer">
-        <p class="tx-sidebar-section-label">设置</p>
-        {@render settingsNav()}
+        <button
+          type="button"
+          class="tx-settings-toggle"
+          class:has-active={Boolean(settingsActiveLabel) && !settingsOpen}
+          aria-expanded={settingsOpen}
+          aria-controls="tx-sidebar-settings-nav"
+          onclick={() => (settingsOpen = !settingsOpen)}
+        >
+          <span class="tx-settings-toggle__main">
+            <Settings size={14} strokeWidth={2} aria-hidden="true" />
+            <span>设置</span>
+            {#if !settingsOpen && settingsActiveLabel}
+              <span class="tx-settings-active-pill">{settingsActiveLabel}</span>
+            {/if}
+          </span>
+          <ChevronDown
+            size={14}
+            strokeWidth={2}
+            class={`tx-settings-chevron ${settingsOpen ? "open" : ""}`}
+            aria-hidden="true"
+          />
+        </button>
+        {#if settingsOpen}
+          <nav id="tx-sidebar-settings-nav" class="tx-settings-nav" aria-label="全局设置">
+            {@render settingsNav()}
+          </nav>
+        {/if}
         <div class="tx-app-meta">
           <p class="tx-app-version">v{APP_VERSION}</p>
           <button type="button" class="tx-repo-link" onclick={() => void openRepo()}>

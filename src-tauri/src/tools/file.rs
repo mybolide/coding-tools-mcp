@@ -16,21 +16,36 @@ const DEFAULT_SEARCH_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// count, so ignored-directory misses or sparse globs cannot scan forever.
 const DEFAULT_MAX_VISITED_ENTRIES: usize = 50_000;
 const BINARY_PEEK_BYTES: usize = 8192;
+const MAX_BATCH_READ_FILES: usize = 20;
+const MAX_BATCH_TOTAL_BYTES: usize = 1_048_576;
 
 pub fn read_file(ws: &Workspace, args: &Value) -> Result<Value, WorkspaceError> {
-    let path = args
+    let single_path = args
         .get("path")
         .and_then(Value::as_str)
-        .ok_or_else(|| WorkspaceError::invalid_argument("path is required"))?;
-    let resolved = ws.resolve_read_path(path)?;
-    if resolved.path.is_dir() {
-        return Err(WorkspaceError::Tool {
-            code: "IS_DIRECTORY",
-            message: "Path is a directory.".into(),
-            category: "validation",
-            retryable: false,
-        });
-    }
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let has_paths_arg = args.get("paths").is_some();
+    let batch_paths = if let Some(raw_paths) = args.get("paths") {
+        let array = raw_paths
+            .as_array()
+            .ok_or_else(|| WorkspaceError::invalid_argument("paths must be an array of strings"))?;
+        let mut collected = Vec::with_capacity(array.len());
+        for item in array {
+            let value = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    WorkspaceError::invalid_argument("paths entries must be non-empty strings")
+                })?;
+            collected.push(value.to_string());
+        }
+        collected
+    } else {
+        Vec::new()
+    };
+
     let max_bytes = args
         .get("max_bytes")
         .and_then(Value::as_u64)
@@ -40,13 +55,121 @@ pub fn read_file(ws: &Workspace, args: &Value) -> Result<Value, WorkspaceError> 
         .and_then(Value::as_u64)
         .unwrap_or(1)
         .max(1) as usize;
-    let end_line = args.get("end_line").and_then(Value::as_u64).map(|v| v as usize);
+    let end_line = args
+        .get("end_line")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
+
+    if !has_paths_arg {
+        let path =
+            single_path.ok_or_else(|| WorkspaceError::invalid_argument("path is required"))?;
+        return read_single_file(ws, path, max_bytes, start_line, end_line);
+    }
+
+    let mut requested = Vec::new();
+    if let Some(primary) = single_path {
+        requested.push(primary.to_string());
+    }
+    for item in batch_paths {
+        if !requested.contains(&item) {
+            requested.push(item);
+        }
+    }
+    if requested.is_empty() {
+        return Err(WorkspaceError::invalid_argument(
+            "path or non-empty paths is required",
+        ));
+    }
+    if requested.len() > MAX_BATCH_READ_FILES {
+        return Err(WorkspaceError::invalid_argument(format!(
+            "paths supports at most {MAX_BATCH_READ_FILES} files per call"
+        )));
+    }
+
+    let mut files = Vec::with_capacity(requested.len());
+    let mut remaining_budget = MAX_BATCH_TOTAL_BYTES;
+    let mut first_success: Option<Value> = None;
+    let mut first_error: Option<WorkspaceError> = None;
+
+    for raw_path in &requested {
+        let file_budget = max_bytes.min(remaining_budget.max(1));
+        match read_single_file(ws, raw_path, file_budget, start_line, end_line) {
+            Ok(payload) => {
+                let bytes_read = payload
+                    .get("bytes_read")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                remaining_budget = remaining_budget.saturating_sub(bytes_read);
+                if first_success.is_none() {
+                    first_success = Some(payload.clone());
+                }
+                files.push(payload);
+            }
+            Err(err) => {
+                let is_security = matches!(
+                    &err,
+                    WorkspaceError::Tool {
+                        category: "security",
+                        ..
+                    } | WorkspaceError::ToolDetails {
+                        category: "security",
+                        ..
+                    }
+                );
+                if is_security || requested.len() == 1 {
+                    return Err(err);
+                }
+                files.push(json!({
+                    "ok": false,
+                    "path": raw_path,
+                    "error": err.to_error_value()
+                }));
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+
+    let Some(mut primary) = first_success else {
+        return Err(first_error
+            .unwrap_or_else(|| WorkspaceError::not_found("No readable files found in paths")));
+    };
+    if let Some(object) = primary.as_object_mut() {
+        object.insert("file_count".into(), json!(files.len()));
+        object.insert("files".into(), Value::Array(files));
+    }
+    Ok(tool_ok(primary))
+}
+
+fn read_single_file(
+    ws: &Workspace,
+    path: &str,
+    max_bytes: usize,
+    start_line: usize,
+    end_line: Option<usize>,
+) -> Result<Value, WorkspaceError> {
+    let resolved = ws.resolve_read_path(path)?;
+    if resolved.path.is_dir() {
+        return Err(WorkspaceError::Tool {
+            code: "IS_DIRECTORY",
+            message: "Path is a directory.".into(),
+            category: "validation",
+            retryable: false,
+        });
+    }
 
     let file_len = fs::metadata(&resolved.path)
         .map_err(|_| WorkspaceError::not_found("File not found"))?
         .len();
     if file_len > STREAMING_READ_THRESHOLD {
-        return read_file_streaming(&resolved.path, &resolved.display, max_bytes, start_line, end_line);
+        return read_file_streaming(
+            &resolved.path,
+            &resolved.display,
+            max_bytes,
+            start_line,
+            end_line,
+        );
     }
     let data = fs::read(&resolved.path).map_err(|_| WorkspaceError::not_found("File not found"))?;
     if data.iter().take(4096).any(|b| *b == 0) {
@@ -184,7 +307,7 @@ fn read_file_streaming(
         if selection_complete(overflow, total_lines, end_line) {
             if !line_pending.is_empty() {
                 let line_no = total_lines + 1;
-                if line_no >= start_line && end_line.map_or(true, |end| line_no <= end) {
+                if line_no >= start_line && end_line.is_none_or(|end| line_no <= end) {
                     append_capped(&mut selected, &line_pending, max_bytes, &mut overflow);
                 }
                 total_lines = line_no;
@@ -205,7 +328,7 @@ fn read_file_streaming(
     // semantics) and flushes any buffered selection bytes — only at true EOF.
     if hit_eof && seen > 0 && last_byte != b'\n' {
         let line_no = total_lines + 1;
-        if line_no >= start_line && end_line.map_or(true, |end| line_no <= end) {
+        if line_no >= start_line && end_line.is_none_or(|end| line_no <= end) {
             append_capped(&mut selected, &line_pending, max_bytes, &mut overflow);
         }
         total_lines += 1;
@@ -273,7 +396,7 @@ fn consume_stream_lines(
     let mut idx = 0;
     while idx < window.len() {
         let line_no = *total_lines + 1;
-        let in_range = line_no >= start_line && end_line.map_or(true, |end| line_no <= end);
+        let in_range = line_no >= start_line && end_line.is_none_or(|end| line_no <= end);
         match window[idx..].iter().position(|&b| b == b'\n') {
             Some(rel) => {
                 let line_end = idx + rel + 1;
@@ -340,7 +463,10 @@ pub fn list_dir(ws: &Workspace, args: &Value) -> Result<Value, WorkspaceError> {
     if !resolved.path.is_dir() {
         return Err(WorkspaceError::not_a_directory("Path is not a directory"));
     }
-    let recursive = args.get("recursive").and_then(Value::as_bool).unwrap_or(false);
+    let recursive = args
+        .get("recursive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let max_depth = args
         .get("max_depth")
         .and_then(Value::as_u64)
@@ -576,9 +702,7 @@ pub fn search_text(ws: &Workspace, args: &Value) -> Result<Value, WorkspaceError
         for entry in WalkDir::new(&walk_root)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|entry| {
-                walk_allows_entry(ws, &walk_root, entry, false, include_ignored)
-            })
+            .filter_entry(|entry| walk_allows_entry(ws, &walk_root, entry, false, include_ignored))
             .filter_map(Result::ok)
         {
             visited += 1;
@@ -903,11 +1027,7 @@ fn truncate_bytes(text: &str, max_bytes: usize) -> (String, bool, Option<&'stati
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    (
-        text[..end].to_string(),
-        true,
-        Some("bytes"),
-    )
+    (text[..end].to_string(), true, Some("bytes"))
 }
 
 fn string_list_arg(args: &Value, key: &str) -> Vec<String> {
@@ -971,9 +1091,7 @@ fn simple_glob(pattern: &str, text: &str) -> bool {
 
 fn format_mtime(st: Option<SystemTime>) -> Option<String> {
     st.map(|t| {
-        let d = t
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
+        let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         format!("{}.{:03}Z", d.as_secs(), d.subsec_millis())
     })
 }
@@ -984,7 +1102,12 @@ mod streaming_tests {
 
     /// Reference (pre-fix) semantics reimplemented compactly, used as the
     /// oracle for the streaming path on inputs above the threshold.
-    fn legacy_reference(content: &str, max_bytes: usize, start_line: usize, end_line: Option<usize>) -> Value {
+    fn legacy_reference(
+        content: &str,
+        max_bytes: usize,
+        start_line: usize,
+        end_line: Option<usize>,
+    ) -> Value {
         let lines: Vec<&str> = content.split_inclusive('\n').collect();
         let total_lines = lines.len();
         let end = end_line.unwrap_or(total_lines).min(total_lines);
@@ -1022,13 +1145,22 @@ mod streaming_tests {
     }
 
     fn compare(body: String, max_bytes: usize, start_line: usize, end_line: Option<usize>) {
-        let dir = std::env::temp_dir().join(format!("ctm-stream-test-{}", uuid::Uuid::new_v4().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("ctm-stream-test-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("big.txt");
         std::fs::write(&path, &body).unwrap();
-        let streamed = read_file_streaming(&path, "big.txt", max_bytes, start_line, end_line).unwrap();
+        let streamed =
+            read_file_streaming(&path, "big.txt", max_bytes, start_line, end_line).unwrap();
         let expect = legacy_reference(&body, max_bytes, start_line, end_line);
-        for key in ["content", "start_line", "end_line", "bytes_read", "truncated", "truncated_by"] {
+        for key in [
+            "content",
+            "start_line",
+            "end_line",
+            "bytes_read",
+            "truncated",
+            "truncated_by",
+        ] {
             assert_eq!(
                 streamed.get(key).unwrap(),
                 expect.get(key).unwrap(),
@@ -1046,10 +1178,9 @@ mod streaming_tests {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        let early = warnings.iter().any(|w| {
-            w.as_str()
-                .is_some_and(|s| s.contains("stopped early"))
-        });
+        let early = warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("stopped early")));
         if early {
             assert!(
                 streamed.get("total_lines").unwrap().as_u64().unwrap()
@@ -1070,7 +1201,9 @@ mod streaming_tests {
     fn streaming_matches_legacy_semantics() {
         let mut body = String::new();
         for i in 0..200_000 {
-            body.push_str(&format!("line-{i:06} with some ASCII content plus 中文与 emoji 🌬\n"));
+            body.push_str(&format!(
+                "line-{i:06} with some ASCII content plus 中文与 emoji 🌬\n"
+            ));
         }
         body.push_str("final line without newline");
         // Exercise: full read, ranges, truncation at ascii and multibyte boundaries.
@@ -1084,7 +1217,10 @@ mod streaming_tests {
 
     #[test]
     fn streaming_stops_before_eof_once_max_bytes_filled() {
-        let dir = std::env::temp_dir().join(format!("ctm-stream-early-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!(
+            "ctm-stream-early-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("huge.txt");
         // ~8 MiB of lines — well above a 1 KiB content cap.
@@ -1099,11 +1235,14 @@ mod streaming_tests {
         assert_eq!(streamed["truncated"], true);
         assert!(streamed["total_bytes"].as_u64().unwrap() < body.len() as u64);
         let warnings = streamed["warnings"].as_array().unwrap();
-        assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("stopped early")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("stopped early")));
     }
 
     fn stream_bytes(bytes: &[u8]) -> Result<Value, WorkspaceError> {
-        let dir = std::env::temp_dir().join(format!("ctm-stream-adv-{}", uuid::Uuid::new_v4().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("ctm-stream-adv-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("f.bin");
         std::fs::write(&path, bytes).unwrap();
@@ -1115,7 +1254,10 @@ mod streaming_tests {
     #[test]
     fn incomplete_utf8_at_eof_errors() {
         let err = stream_bytes(&[0xE4]).unwrap_err();
-        assert!(format!("{err:?}").contains("UNSUPPORTED_ENCODING") || format!("{err}").contains("utf-8"));
+        assert!(
+            format!("{err:?}").contains("UNSUPPORTED_ENCODING")
+                || format!("{err}").contains("utf-8")
+        );
     }
 
     #[test]
@@ -1123,7 +1265,10 @@ mod streaming_tests {
         let mut bytes = b"hello\n".to_vec();
         bytes.push(0xE4);
         let err = stream_bytes(&bytes).unwrap_err();
-        assert!(format!("{err:?}").contains("UNSUPPORTED_ENCODING") || format!("{err}").contains("utf-8"));
+        assert!(
+            format!("{err:?}").contains("UNSUPPORTED_ENCODING")
+                || format!("{err}").contains("utf-8")
+        );
     }
 
     #[test]
@@ -1131,13 +1276,20 @@ mod streaming_tests {
         let mut body = vec![b'x'; 65535];
         body.extend_from_slice("中".as_bytes());
         body.push(b'\n');
-        let dir = std::env::temp_dir().join(format!("ctm-stream-chunk-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!(
+            "ctm-stream-chunk-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("f.txt");
         std::fs::write(&path, &body).unwrap();
         let v = read_file_streaming(&path, "f.txt", 70_000, 1, None).unwrap();
         std::fs::remove_dir_all(&dir).ok();
-        assert!(v.get("content").and_then(|c| c.as_str()).unwrap().contains('中'));
+        assert!(v
+            .get("content")
+            .and_then(|c| c.as_str())
+            .unwrap()
+            .contains('中'));
     }
 }
 

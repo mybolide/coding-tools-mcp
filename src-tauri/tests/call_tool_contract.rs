@@ -129,9 +129,56 @@ fn default_cwd_is_used_by_file_and_native_exec_tools() {
     let file = assert_ok(&file_result);
     assert_eq!(file["path"], "src/math.js");
 
+    let batch_result = invoke(
+        &ctx,
+        "read_file",
+        json!({"paths": ["math.js", "../README.md"]}),
+    );
+    let batch = assert_ok(&batch_result);
+    assert_eq!(batch["file_count"], 2);
+    assert_eq!(batch["files"][0]["path"], "src/math.js");
+
     let pwd_result = invoke(&ctx, "exec_command", json!({"cmd": "pwd"}));
     let pwd = assert_ok(&pwd_result);
     assert!(pwd["stdout"].as_str().unwrap_or("").contains("src"));
+}
+
+#[test]
+fn read_output_wait_ms_polls_background_session_without_write_stdin() {
+    let fx = tiny_js_fixture();
+    let ctx = ctx_for(&fx.root);
+    let started = invoke(
+        &ctx,
+        "exec_command",
+        json!({
+            "cmd": format!("{TEST_PYTHON} -c \"import time; time.sleep(0.15); print('readonly-poll-ok')\""),
+            "filesystem_scope": "workspace",
+            "timeout_ms": 60000,
+            "yield_time_ms": 0
+        }),
+    );
+    let payload = assert_ok(&started);
+    assert_eq!(payload["status"], "running");
+    let stdout_ref = payload["output_refs"]["stdout"]
+        .as_str()
+        .expect("stdout output_ref");
+
+    let polled = invoke(
+        &ctx,
+        "read_output",
+        json!({
+            "output_ref": stdout_ref,
+            "wait_ms": 30000
+        }),
+    );
+    let polled = assert_ok(&polled);
+    assert_eq!(polled["status"], "exited");
+    assert_eq!(polled["termination_reason"], "exited");
+    assert_eq!(polled["exit_code"], 0);
+    assert!(polled["content"]
+        .as_str()
+        .unwrap_or("")
+        .contains("readonly-poll-ok"));
 }
 
 #[test]

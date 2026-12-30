@@ -29,7 +29,11 @@ pub async fn query_http_access_logs(
             }
             Ok(vec![id.to_string()])
         } else {
-            Ok(store.list().iter().map(|profile| profile.id.clone()).collect())
+            Ok(store
+                .list()
+                .iter()
+                .map(|profile| profile.id.clone())
+                .collect())
         }
     })?;
     // 查询会同步遍历并逐行解析多个文件，放入 blocking 池避免阻塞监听服务。

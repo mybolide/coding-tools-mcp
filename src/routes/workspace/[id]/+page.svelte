@@ -1,5 +1,7 @@
 <script lang="ts">
   import { goto } from "$app/navigation";
+  import { listen } from "@tauri-apps/api/event";
+  import { onMount } from "svelte";
   import { page } from "$app/stores";
   import ActionsAuthForm from "$lib/components/ActionsAuthForm.svelte";
   import ActionsPolicyForm, {
@@ -553,6 +555,29 @@
 
     return () => {
       loadGeneration += 1;
+    };
+  });
+
+  onMount(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    void (async () => {
+      try {
+        unlisten = await listen<string>("runtimes-restored", (event) => {
+          if (!event.payload || event.payload === workspaceId) {
+            void load();
+          }
+        });
+        if (disposed) {
+          unlisten();
+        }
+      } catch {
+        // Non-Tauri environment: ignore.
+      }
+    })();
+    return () => {
+      disposed = true;
+      unlisten?.();
     };
   });
 </script>

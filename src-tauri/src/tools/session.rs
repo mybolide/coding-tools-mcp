@@ -217,6 +217,22 @@ impl ExecSession {
         }
     }
 
+    pub fn status_fields(&self) -> (&'static str, String, Option<i32>) {
+        let exit_code = *self.exit_code.lock().expect("exit_code lock");
+        let termination_reason = self
+            .termination_reason
+            .lock()
+            .expect("termination lock")
+            .clone();
+        let status = if self.has_exited() {
+            "exited"
+        } else {
+            "running"
+        };
+        let reason = termination_reason.unwrap_or_else(|| "running".to_string());
+        (status, reason, exit_code)
+    }
+
     pub fn snapshot(&self, max_output_bytes: usize) -> Value {
         let stdout_bytes = self.stdout.lock().expect("stdout lock").clone();
         let stderr_bytes = self.stderr.lock().expect("stderr lock").clone();
@@ -309,7 +325,28 @@ pub fn read_output(store: &SessionStore, args: &Value) -> Result<Value, Workspac
         ));
     }
     let session = store.get(session_id)?;
-    tauri::async_runtime::block_on(session.refresh_status());
+    let wait_ms = args
+        .get("wait_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(30_000);
+    tauri::async_runtime::block_on(async {
+        if wait_ms > 0 {
+            let deadline = Instant::now() + std::time::Duration::from_millis(wait_ms);
+            loop {
+                session.refresh_status().await;
+                if session.has_exited() || Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        } else {
+            session.refresh_status().await;
+        }
+        if session.has_exited() {
+            session.wait_for_readers().await;
+        }
+    });
 
     let requested_stream = args.get("stream").and_then(Value::as_str).unwrap_or("");
     let stream = if ref_stream == "stdout" || ref_stream == "stderr" {
@@ -334,8 +371,13 @@ pub fn read_output(store: &SessionStore, args: &Value) -> Result<Value, Workspac
     } else {
         None
     };
+    let (status, termination_reason, exit_code) = session.status_fields();
 
     Ok(tool_ok(json!({
+        "session_id": session_id,
+        "status": status,
+        "termination_reason": termination_reason,
+        "exit_code": exit_code,
         "output_ref": output_ref,
         "stream_output_ref": format!("session:{session_id}:{stream}"),
         "stream": stream,
@@ -408,8 +450,19 @@ pub fn write_stdin(store: &SessionStore, args: &Value) -> Result<Value, Workspac
         .and_then(Value::as_u64)
         .unwrap_or(1000)
         .min(30_000);
-    std::thread::sleep(std::time::Duration::from_millis(yield_ms));
-    tauri::async_runtime::block_on(session.refresh_status());
+    tauri::async_runtime::block_on(async {
+        let deadline = Instant::now() + std::time::Duration::from_millis(yield_ms);
+        loop {
+            session.refresh_status().await;
+            if session.has_exited() || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        if session.has_exited() {
+            session.wait_for_readers().await;
+        }
+    });
     Ok(tool_ok(session.snapshot(max_output_bytes)))
 }
 

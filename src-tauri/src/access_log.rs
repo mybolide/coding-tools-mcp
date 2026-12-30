@@ -650,10 +650,9 @@ fn cleanup_access_logs_in_dir(
 fn parse_access_log_name(name: &str) -> Option<(&str, NaiveDate)> {
     let (service, rest) = if let Some(rest) = name.strip_prefix("mcp-access-") {
         ("mcp", rest)
-    } else if let Some(rest) = name.strip_prefix("actions-access-") {
-        ("actions", rest)
     } else {
-        return None;
+        let rest = name.strip_prefix("actions-access-")?;
+        ("actions", rest)
     };
     let date = rest.strip_suffix(".log")?;
     NaiveDate::parse_from_str(date, "%Y-%m-%d")
@@ -842,15 +841,23 @@ mod tests {
             .open(&active_path)
             .expect("open active writer");
 
-        assert_eq!(clear_log_files_in_directory(dir.path()).expect("clear logs"), 3);
-        assert_eq!(fs::metadata(&active_path).expect("active metadata").len(), 0);
+        assert_eq!(
+            clear_log_files_in_directory(dir.path()).expect("clear logs"),
+            3
+        );
+        assert_eq!(
+            fs::metadata(&active_path).expect("active metadata").len(),
+            0
+        );
         assert_eq!(
             fs::metadata(workspace.join("stdout.log"))
                 .expect("stdout metadata")
                 .len(),
             0
         );
-        active.write_all(b"new tunnel log\n").expect("append after clear");
+        active
+            .write_all(b"new tunnel log\n")
+            .expect("append after clear");
         assert_eq!(
             fs::read_to_string(active_path).expect("read active log"),
             "new tunnel log\n"
@@ -990,11 +997,7 @@ mod tests {
             content.push_str(&line);
             content.push('\n');
         }
-        fs::write(
-            workspace.join("mcp-access-2026-09-10.log"),
-            content,
-        )
-        .expect("access log");
+        fs::write(workspace.join("mcp-access-2026-09-10.log"), content).expect("access log");
 
         let failures = query_access_logs_from_root(
             dir.path(),

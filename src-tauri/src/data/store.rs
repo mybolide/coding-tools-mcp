@@ -80,6 +80,63 @@ impl DataStore {
         self.save()
     }
 
+    pub fn window_bounds(&self) -> Option<(u32, u32)> {
+        self.data
+            .window_bounds
+            .map(|bounds| (bounds.width, bounds.height))
+    }
+
+    pub fn set_window_bounds(&mut self, width: u32, height: u32) -> AppResult<()> {
+        let next = super::model::WindowBounds { width, height };
+        if self.data.window_bounds == Some(next) {
+            return Ok(());
+        }
+        self.data.window_bounds = Some(next);
+        self.save()
+    }
+
+    pub fn active_mcp_workspace_ids(&self) -> Vec<String> {
+        self.data.active_mcp_workspace_ids.clone()
+    }
+
+    pub fn active_actions_workspace_ids(&self) -> Vec<String> {
+        self.data.active_actions_workspace_ids.clone()
+    }
+
+    pub fn set_mcp_workspace_active(&mut self, id: &str, active: bool) -> AppResult<()> {
+        let exists = self
+            .data
+            .active_mcp_workspace_ids
+            .iter()
+            .any(|item| item == id);
+        if active && !exists {
+            self.data.active_mcp_workspace_ids.push(id.to_string());
+            self.save()?;
+        } else if !active && exists {
+            self.data.active_mcp_workspace_ids.retain(|item| item != id);
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub fn set_actions_workspace_active(&mut self, id: &str, active: bool) -> AppResult<()> {
+        let exists = self
+            .data
+            .active_actions_workspace_ids
+            .iter()
+            .any(|item| item == id);
+        if active && !exists {
+            self.data.active_actions_workspace_ids.push(id.to_string());
+            self.save()?;
+        } else if !active && exists {
+            self.data
+                .active_actions_workspace_ids
+                .retain(|item| item != id);
+            self.save()?;
+        }
+        Ok(())
+    }
+
     pub fn list(&self) -> &[WorkspaceProfile] {
         &self.data.profiles
     }
@@ -115,6 +172,10 @@ impl DataStore {
         };
         let removed = self.data.profiles.remove(index);
         self.data.workspace_secrets.remove(id);
+        self.data.active_mcp_workspace_ids.retain(|item| item != id);
+        self.data
+            .active_actions_workspace_ids
+            .retain(|item| item != id);
         self.save()?;
         Ok(Some(removed))
     }
@@ -171,7 +232,11 @@ impl DataStore {
         self.save()
     }
 
-    pub fn regenerate_workspace_secret(&mut self, profile_id: &str, key: &str) -> AppResult<String> {
+    pub fn regenerate_workspace_secret(
+        &mut self,
+        profile_id: &str,
+        key: &str,
+    ) -> AppResult<String> {
         let value = shared_value_for_key(key);
         self.set_workspace_secret(profile_id, key, &value)?;
         Ok(value)
@@ -226,7 +291,6 @@ impl DataStore {
         }
         self.save()
     }
-
 }
 
 fn lock_data_file() -> AppResult<std::sync::MutexGuard<'static, ()>> {

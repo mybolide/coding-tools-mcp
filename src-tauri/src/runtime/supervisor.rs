@@ -94,6 +94,7 @@ impl RuntimeSupervisor {
     ///
     /// 删除工作区现改用异步 begin_stop、等待在途请求与日志落盘、再 finish_stop；保留此
     /// 方法供维护者决定后续兼容策略，因此当前 Audit 流程不再调用它。
+    #[allow(dead_code)]
     pub fn drop_workspace(&mut self, profile: &WorkspaceProfile) {
         self.sync_stop_and_wait(profile, ServiceKind::Mcp);
         self.sync_stop_and_wait(profile, ServiceKind::Actions);
@@ -287,8 +288,8 @@ impl RuntimeSupervisor {
                 } else {
                     None
                 };
-                let upstream = prepared_upstream
-                    .unwrap_or_else(|| Arc::new(UpstreamMcpManager::empty()));
+                let upstream =
+                    prepared_upstream.unwrap_or_else(|| Arc::new(UpstreamMcpManager::empty()));
                 mcp::spawn_listener(
                     port,
                     PathBuf::from(&profile.path),
@@ -407,6 +408,7 @@ impl RuntimeSupervisor {
         Ok(self.status(profile, kind))
     }
 
+    #[allow(dead_code)]
     fn sync_stop_and_wait(&mut self, profile: &WorkspaceProfile, kind: ServiceKind) {
         let port = port_for(profile, kind);
         let handle = self.begin_stop(&profile.id, kind);

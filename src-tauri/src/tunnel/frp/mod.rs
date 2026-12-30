@@ -9,9 +9,9 @@ use std::collections::HashSet;
 use super::TunnelServiceKind;
 
 pub(crate) use client::{
-    acquire_frpc_operation_lock, clear_managed_frpc_pid, frpc_log_name, frpc_reconnect_loop_detected,
-    managed_frpc_config_matches, probe_host_network_available, probe_local_actions_ok,
-    probe_local_mcp_ok, probe_public_mcp_endpoint, read_frpc_log_tail,
+    acquire_frpc_operation_lock, clear_managed_frpc_pid, frpc_log_name,
+    frpc_reconnect_loop_detected, managed_frpc_config_matches, probe_host_network_available,
+    probe_local_actions_ok, probe_local_mcp_ok, probe_public_mcp_endpoint, read_frpc_log_tail,
     stop_recorded_frpc_instance, PublicMcpProbe,
 };
 pub(crate) use client::{cached_frpc_path, download_frpc_to_cache};
@@ -389,7 +389,12 @@ mod tests {
         profile.tunnel.frp_server = "frp.example.com".into();
         profile.tunnel.frp_subdomain = "demo".into();
         profile.tunnel.frp_tls = true;
-        let config = frp_server_config(&profile, TunnelServiceKind::Mcp, &AppSettings::default(), None);
+        let config = frp_server_config(
+            &profile,
+            TunnelServiceKind::Mcp,
+            &AppSettings::default(),
+            None,
+        );
         let toml = build_frpc_toml(&config);
         assert!(toml.contains("transport.tls.enable = true"));
     }

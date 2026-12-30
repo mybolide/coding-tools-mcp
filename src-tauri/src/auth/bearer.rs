@@ -1,21 +1,33 @@
-use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
+use axum::http::{
+    header::{AUTHORIZATION, WWW_AUTHENTICATE},
+    HeaderMap, StatusCode,
+};
 use axum::response::{IntoResponse, Response};
+
+fn bearer_unauthorized(message: &'static str) -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(WWW_AUTHENTICATE, "Bearer realm=\"coding-tools-mcp\"")],
+        message,
+    )
+        .into_response()
+}
 
 pub fn verify_bearer_header(headers: &HeaderMap, expected: &str) -> Option<Response> {
     let Some(header_value) = headers.get(AUTHORIZATION) else {
-        return Some((StatusCode::UNAUTHORIZED, "Missing Authorization header").into_response());
+        return Some(bearer_unauthorized("Missing Authorization header"));
     };
 
     let Ok(header_str) = header_value.to_str() else {
-        return Some((StatusCode::UNAUTHORIZED, "Invalid Authorization header").into_response());
+        return Some(bearer_unauthorized("Invalid Authorization header"));
     };
 
     let Some(token) = header_str.strip_prefix("Bearer ").map(str::trim) else {
-        return Some((StatusCode::UNAUTHORIZED, "Invalid bearer token").into_response());
+        return Some(bearer_unauthorized("Invalid bearer token"));
     };
 
     if !constant_time_eq_str(token, expected) {
-        return Some((StatusCode::UNAUTHORIZED, "Invalid bearer token").into_response());
+        return Some(bearer_unauthorized("Invalid bearer token"));
     }
 
     None
@@ -49,7 +61,12 @@ mod tests {
     #[test]
     fn rejects_missing_or_invalid_bearer_token() {
         let headers = HeaderMap::new();
-        assert!(verify_bearer_header(&headers, "secret-token").is_some());
+        let missing = verify_bearer_header(&headers, "secret-token").expect("missing header");
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            missing.headers()[WWW_AUTHENTICATE],
+            "Bearer realm=\"coding-tools-mcp\""
+        );
 
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, "Basic secret-token".parse().unwrap());

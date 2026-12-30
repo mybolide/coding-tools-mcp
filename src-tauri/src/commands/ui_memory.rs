@@ -3,8 +3,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::Serialize;
 use tauri::command;
 use tauri::webview::WebviewWindowBuilder;
-use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl};
+use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, Size, WebviewUrl};
 
+use crate::commands::window_chrome::{
+    clamp_normal_window_size, monitor_logical_size, record_normal_window_size,
+    target_normal_window_size, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT,
+    MIN_WINDOW_WIDTH,
+};
 use crate::error::{AppError, AppResult};
 
 /// When true, `RunEvent::ExitRequested` must call `prevent_exit` so destroying
@@ -44,6 +49,7 @@ pub struct WebviewMemorySample {
     pub supported: bool,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn bytes_to_mb(bytes: u64) -> f64 {
     (bytes as f64) / (1024.0 * 1024.0)
 }
@@ -53,22 +59,18 @@ fn is_sane_position(pos: &PhysicalPosition<i32>) -> bool {
     pos.x > -10_000 && pos.y > -10_000 && pos.x < 50_000 && pos.y < 50_000
 }
 
-fn is_sane_size(size: &PhysicalSize<u32>) -> bool {
-    size.width >= 200 && size.height >= 200 && size.width < 20_000 && size.height < 20_000
-}
-
 /// Sample UI-related memory. Does not touch MCP/Actions/FRP runtimes.
 #[command]
 pub fn get_webview_memory_sample() -> AppResult<WebviewMemorySample> {
     #[cfg(windows)]
     {
         let sample = crate::platform::windows::process::sample_process_tree_memory()?;
-        return Ok(WebviewMemorySample {
+        Ok(WebviewMemorySample {
             main_mb: (bytes_to_mb(sample.main_bytes) * 10.0).round() / 10.0,
             webview_mb: (bytes_to_mb(sample.webview_bytes) * 10.0).round() / 10.0,
             webview_process_count: sample.webview_process_count,
             supported: true,
-        });
+        })
     }
     #[cfg(not(windows))]
     {
@@ -111,7 +113,7 @@ pub async fn recreate_ui_webview(app: AppHandle) -> AppResult<()> {
     let label = window.label().to_string();
     let was_hidden = !window.is_visible().unwrap_or(true);
     let was_minimized = window.is_minimized().unwrap_or(false);
-    let is_maximized = window.is_maximized().unwrap_or(false);
+    let was_maximized_before = window.is_maximized().unwrap_or(false);
 
     // Unminimize BEFORE reading geometry. Minimized windows on Windows often
     // report outer_position ≈ (-32000, -32000); restoring that parks the new
@@ -122,24 +124,26 @@ pub async fn recreate_ui_webview(app: AppHandle) -> AppResult<()> {
     let _ = window.show();
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
-    let outer_position = window
-        .outer_position()
-        .ok()
-        .filter(|pos| is_sane_position(pos));
-    let outer_size = window.outer_size().ok().filter(|size| is_sane_size(size));
+    let is_maximized = was_maximized_before || window.is_maximized().unwrap_or(false);
+    if !is_maximized {
+        record_normal_window_size(&window);
+    }
+    let outer_position = if is_maximized {
+        None
+    } else {
+        window.outer_position().ok().filter(is_sane_position)
+    };
+    let target_logical_size = target_normal_window_size(&window, is_maximized);
 
     // Keepalive window: ensures destroy(main) is not "close last window → exit".
-    let keepalive = WebviewWindowBuilder::new(
-        &app,
-        KEEPALIVE_LABEL,
-        WebviewUrl::App("index.html".into()),
-    )
-    .visible(false)
-    .skip_taskbar(true)
-    .title(" ")
-    .inner_size(1.0, 1.0)
-    .build()
-    .map_err(|err| AppError::Message(format!("keepalive window failed: {err}")))?;
+    let keepalive =
+        WebviewWindowBuilder::new(&app, KEEPALIVE_LABEL, WebviewUrl::App("index.html".into()))
+            .visible(false)
+            .skip_taskbar(true)
+            .title(" ")
+            .inner_size(1.0, 1.0)
+            .build()
+            .map_err(|err| AppError::Message(format!("keepalive window failed: {err}")))?;
 
     window
         .destroy()
@@ -162,26 +166,31 @@ pub async fn recreate_ui_webview(app: AppHandle) -> AppResult<()> {
 
     let new_window = match new_window {
         Ok(w) => w,
-        Err(config_err) => WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
-            .title("Coding Tools MCP")
-            .inner_size(1280.0, 800.0)
-            .min_inner_size(960.0, 640.0)
-            .build()
-            .map_err(|err| {
-                AppError::Message(format!(
-                    "rebuild webview failed ({config_err}); fallback also failed: {err}"
-                ))
-            })?,
+        Err(config_err) => {
+            WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
+                .title("Coding Tools MCP")
+                .inner_size(DEFAULT_WINDOW_WIDTH as f64, DEFAULT_WINDOW_HEIGHT as f64)
+                .min_inner_size(MIN_WINDOW_WIDTH as f64, MIN_WINDOW_HEIGHT as f64)
+                .build()
+                .map_err(|err| {
+                    AppError::Message(format!(
+                        "rebuild webview failed ({config_err}); fallback also failed: {err}"
+                    ))
+                })?
+        }
     };
 
-    if let Some(size) = outer_size {
-        let _ = new_window.set_size(tauri::Size::Physical(size));
-    }
     if let Some(pos) = outer_position {
         let _ = new_window.set_position(tauri::Position::Physical(pos));
     } else {
         let _ = new_window.center();
     }
+    let final_size =
+        clamp_normal_window_size(target_logical_size, monitor_logical_size(&new_window));
+    let _ = new_window.set_size(Size::Logical(LogicalSize::new(
+        final_size.0 as f64,
+        final_size.1 as f64,
+    )));
 
     // Establish a normal on-screen window first so later minimize/hide is restorable.
     let _ = new_window.unminimize();

@@ -37,7 +37,10 @@ pub fn create_workspace(
 }
 
 #[tauri::command]
-pub async fn update_workspace(state: State<'_, AppState>, profile: WorkspaceProfile) -> AppResult<()> {
+pub async fn update_workspace(
+    state: State<'_, AppState>,
+    profile: WorkspaceProfile,
+) -> AppResult<()> {
     validate_upstream_mcps(&profile.runtime.upstream_mcps).map_err(AppError::Message)?;
     let current = state.with_workspaces(|store| {
         let current = store

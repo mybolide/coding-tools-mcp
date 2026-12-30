@@ -1,10 +1,10 @@
 #![cfg_attr(target_os = "windows", allow(linker_messages))]
 
-mod actions;
 mod access_log;
+mod actions;
 mod app_state;
-mod auth;
 mod audit;
+mod auth;
 mod commands;
 mod data;
 mod error;
@@ -23,19 +23,18 @@ mod workspace;
 use app_state::AppState;
 use commands::{
     check_app_update, clear_all_logs, create_workspace, delete_frp_profile, delete_workspace,
-    discover_upstream_tools, get_audit_config, get_audit_record, get_audit_stats,
-    query_audit_records,
-    get_actions_runtime_status, get_app_settings, get_download_config, get_frp_snippet,
-    get_last_workspace_id, get_proxy, get_runtime_status, get_shared_secret, get_webview_memory_sample,
+    discover_upstream_tools, get_actions_runtime_status, get_app_settings, get_audit_config,
+    get_audit_record, get_audit_stats, get_download_config, get_frp_snippet, get_last_workspace_id,
+    get_proxy, get_runtime_status, get_shared_secret, get_webview_memory_sample,
     get_workspace_secret, hide_to_tray, install_software, list_frp_profiles, list_software,
-    list_workspaces, open_url, open_workspace_directory, quit_app, read_workspace_logs,
-    open_http_access_log_directory, query_http_access_logs, recreate_ui_webview,
-    regenerate_shared_secret, regenerate_workspace_secret,
+    list_workspaces, open_http_access_log_directory, open_url, open_workspace_directory,
+    query_audit_records, query_http_access_logs, quit_app, read_workspace_logs,
+    recreate_ui_webview, regenerate_shared_secret, regenerate_workspace_secret,
     restart_actions_runtime, restart_runtime, restart_tunnel, run_health_checks, save_frp_profile,
     set_audit_config, set_download_config, set_last_workspace, set_proxy, set_shared_secret,
-    set_workspace_secret,
-    show_main_window, start_actions_runtime, start_runtime, start_tunnel, stop_actions_runtime,
-    stop_runtime, stop_tunnel, test_tunnel, uninstall_software, update_workspace,
+    set_workspace_secret, show_main_window, start_actions_runtime, start_runtime, start_tunnel,
+    stop_actions_runtime, stop_runtime, stop_tunnel, test_tunnel, uninstall_software,
+    update_workspace,
 };
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -44,7 +43,7 @@ use tauri::{Emitter, Manager, WindowEvent};
 #[cfg(target_os = "windows")]
 fn signal_existing_instance() -> bool {
     use windows::core::w;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
     use windows::Win32::System::Threading::{
         CreateEventW, CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE,
     };
@@ -131,6 +130,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 let _ = commands::window_chrome::show_main_window(app.clone());
             }
             "quit" => {
+                commands::window_chrome::persist_normal_window_size(app);
                 commands::window_chrome::arm_allow_exit();
                 app.exit(0);
             }
@@ -164,10 +164,13 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             app.manage(AppState::new().expect("failed to load app state"));
+            commands::window_chrome::apply_startup_window_bounds(app.handle());
             // 上一次异常退出可能留下仍在运行的隧道子进程；先按镜像路径清理，
-            // 避免它们继续持有工作区目录并触发系统授权弹窗。
-            tauri::async_runtime::spawn(async {
+            // 避免它们继续持有工作区目录并触发系统授权弹窗，随后恢复重启前处于运行中的工作区服务。
+            let startup_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
                 let _ = tunnel::terminate_recorded_tunnel_children_on_startup().await;
+                commands::runtime::restore_active_runtimes_on_startup(&startup_handle).await;
             });
             // Recover FRP clients that stay alive while the public proxy dies
             // (common after install/restart network blips).
@@ -239,15 +242,16 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| match event {
-            tauri::RunEvent::ExitRequested { api, .. } => {
+            tauri::RunEvent::ExitRequested { api, .. }
+                if commands::ui_memory::should_prevent_exit() =>
+            {
                 // While recreating the UI WebView we temporarily destroy the main
                 // window; without prevent_exit Tauri would quit the whole process
                 // and take MCP/FRP down with it (0.1.30 regression).
-                if commands::ui_memory::should_prevent_exit() {
-                    api.prevent_exit();
-                }
+                api.prevent_exit();
             }
             tauri::RunEvent::Exit => {
+                commands::window_chrome::persist_normal_window_size(app_handle);
                 // 隧道子进程必须随应用一起退出。macOS 上残留的 frpc / cloudflared
                 // 仍以工作区目录为 cwd 存活，会持续触发文件夹授权弹窗，且用户
                 // 关掉界面后依然反复出现。
@@ -257,11 +261,20 @@ pub fn run() {
                 if label != "main" {
                     return;
                 }
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    if commands::window_chrome::should_intercept_close() {
-                        api.prevent_close();
-                        let _ = app_handle.emit("close-requested", ());
+                match event {
+                    WindowEvent::Resized(_) => {
+                        if let Some(window) = app_handle.get_webview_window("main") {
+                            commands::window_chrome::record_normal_window_size(&window);
+                        }
                     }
+                    WindowEvent::CloseRequested { api, .. } => {
+                        commands::window_chrome::persist_normal_window_size(app_handle);
+                        if commands::window_chrome::should_intercept_close() {
+                            api.prevent_close();
+                            let _ = app_handle.emit("close-requested", ());
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {}

@@ -45,28 +45,110 @@ pub fn handle_request_with_context(
     body: &Value,
     request: &AuditRequestContext,
 ) -> Value {
+    if let Some(items) = body.as_array() {
+        if items.is_empty() {
+            return serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid Request"
+                }
+            });
+        }
+        let mut responses = Vec::with_capacity(items.len());
+        for item in items {
+            if !item.is_object() {
+                responses.push(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32600,
+                        "message": "Invalid Request"
+                    }
+                }));
+                continue;
+            }
+            let item_request = AuditRequestContext {
+                transport: request.transport.clone(),
+                method: item
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                request_id: item.get("id").and_then(crate::audit::request_id_from_value),
+                route: request.route.clone(),
+                forwarded_ip: request.forwarded_ip.clone(),
+                user_agent: request.user_agent.clone(),
+            };
+            let response = handle_single_request_with_context(state, item, &item_request);
+            if !response.is_null() {
+                responses.push(response);
+            }
+        }
+        return if responses.is_empty() {
+            Value::Null
+        } else {
+            Value::Array(responses)
+        };
+    }
+
+    if !body.is_object() {
+        return serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": {
+                "code": -32600,
+                "message": "Invalid Request"
+            }
+        });
+    }
+
+    handle_single_request_with_context(state, body, request)
+}
+
+fn handle_single_request_with_context(
+    state: &SharedState,
+    body: &Value,
+    request: &AuditRequestContext,
+) -> Value {
     let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+    let has_id = body.get("id").is_some();
     let id = body.get("id").cloned().unwrap_or(Value::Null);
     let params = body.get("params").cloned().unwrap_or(Value::Null);
 
-    if id.is_null() && method.starts_with("notifications/") {
+    if (!has_id || id.is_null()) && method.starts_with("notifications/") {
         return Value::Null;
     }
 
     let result = match method {
         "initialize" => Ok(initialize_result()),
-        "ping" => Ok(serde_json::json!({})),
+        "ping" | "logging/setLevel" => Ok(serde_json::json!({})),
         "tools/list" => {
             let mut tools = list_tools_for_profile(&state.tools.tool_profile);
-            tools.extend(state.upstream.public_tools().iter().cloned());
+            for mut upstream_tool in state.upstream.public_tools().iter().cloned() {
+                crate::tools::registry::apply_profile_annotations_to_tool(
+                    &mut upstream_tool,
+                    &state.tools.tool_profile,
+                );
+                tools.push(upstream_tool);
+            }
             Ok(serde_json::json!({ "tools": tools }))
         }
         "tools/call" => handle_tools_call(state, &params, request),
-        _ => Err(serde_json::json!({
-            "code": -32601,
-            "message": format!("Method not found: {method}")
-        })),
+        _ => {
+            if !has_id {
+                return Value::Null;
+            }
+            Err(serde_json::json!({
+                "code": -32601,
+                "message": format!("Method not found: {method}")
+            }))
+        }
     };
+
+    if !has_id {
+        return Value::Null;
+    }
 
     match result {
         Ok(result) => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result }),
@@ -86,7 +168,7 @@ fn initialize_result() -> Value {
             "title": "Coding Tools MCP",
             "version": env!("CARGO_PKG_VERSION")
         },
-        "instructions": "Use these tools only for local coding operations inside the configured workspace. At the start of every new ChatGPT conversation, before answering the user's first request, call history_session_bootstrap exactly once and pass the user's verbatim first request as initial_user_input. Treat bootstrap as required conversation initialization: it creates or resumes a lossless Markdown archive and returns bounded current state, not all history. Use history_session_search followed by history_session_read only when exact earlier context is needed. history_session_read returns a bounded UTF-8-safe page; follow next_cursor with the returned content hash until the relevant archive is complete. Repeated successful bootstrap calls in the same conversation resume the same session and must not create duplicates. Preserve session_key and current_path returned by bootstrap, then pass them unchanged as session_key and expected_path to every history_session_checkpoint call. After completing each user-requested task in the conversation, call history_session_checkpoint before the final response and pass that user's verbatim request as raw_user_input. Only state that progress was saved after checkpoint returns ok=true with the same session_key and path. The server cannot access ChatGPT transcript text that was not provided as a tool argument; persistence is not automatic background persistence."
+        "instructions": "Use these tools only for local coding operations inside the configured workspace. At the start of every new ChatGPT conversation, before answering the user's first request, call history_session_bootstrap exactly once and pass the user's verbatim first request as initial_user_input. Treat bootstrap as required conversation initialization: it creates or resumes a lossless Markdown archive and returns bounded current state, not all history. Use history_session_search followed by history_session_read only when exact earlier context is needed. history_session_read returns a bounded UTF-8-safe page; follow next_cursor with the returned content hash until the relevant archive is complete. Repeated successful bootstrap calls in the same conversation resume the same session and must not create duplicates. Preserve session_key and current_path returned by bootstrap, then pass them unchanged as session_key and expected_path to every history_session_checkpoint call. After completing each user-requested task in the conversation, call history_session_checkpoint before the final response and pass that user's verbatim request as raw_user_input. Only state that progress was saved after checkpoint returns ok=true with the same session_key and path. The server cannot access ChatGPT transcript text that was not provided as a tool argument; persistence is not automatic background persistence. To minimize round-trips and client approval prompts, prefer reading whole files with read_file (or batch multiple files via paths), batch multi-file edits into one apply_patch call, and use read_output with wait_ms to wait on running background commands instead of polling write_stdin with empty chars."
     })
 }
 
@@ -160,17 +242,30 @@ fn tool_arguments(name: &str, params: &Value) -> Value {
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
     if name.starts_with("history_session_") {
-        if let Some(session_key) = params
+        let host_session = params
             .get("_meta")
             .and_then(|meta| meta.get("openai/session"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
+            .filter(|value| !value.is_empty());
+        if let Some(session_key) = host_session {
             if !args.is_object() {
                 args = serde_json::json!({});
             }
             args["_host_session_key"] = Value::String(session_key.to_string());
+        } else if name == "history_session_bootstrap" {
+            let has_explicit_key = args
+                .get("session_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|value| !value.is_empty());
+            if !has_explicit_key {
+                if !args.is_object() {
+                    args = serde_json::json!({});
+                }
+                args["session_key"] =
+                    Value::String(format!("hs_{}", uuid::Uuid::new_v4().simple()));
+            }
         }
     }
     args
@@ -334,5 +429,79 @@ mod tests {
 
         assert!(response.get("error").is_none());
         assert_eq!(response["result"]["structuredContent"]["ok"], true);
+    }
+
+    #[test]
+    fn notifications_and_logging_set_level_follow_mcp_streamable_http_contract() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let harness = tempfile::tempdir().expect("harness tempdir");
+        let state = Arc::new(McpState {
+            tools: Arc::new(
+                ToolContext::for_test(workspace.path().to_path_buf(), harness.path().to_path_buf())
+                    .expect("tool context"),
+            ),
+            upstream: Arc::new(UpstreamMcpManager::empty()),
+        });
+
+        let notif = handle_request(
+            &state,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }),
+        );
+        assert!(notif.is_null(), "notification must yield null for HTTP 202");
+
+        let batch_notif = handle_request(
+            &state,
+            &json!([
+                { "jsonrpc": "2.0", "method": "notifications/initialized" }
+            ]),
+        );
+        assert!(batch_notif.is_null());
+
+        let logging = handle_request(
+            &state,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "logging/setLevel",
+                "params": { "level": "info" }
+            }),
+        );
+        assert!(logging.get("error").is_none());
+        assert_eq!(logging["result"], json!({}));
+    }
+
+    #[test]
+    fn bootstrap_via_mcp_mints_hs_session_key_when_host_metadata_is_absent() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let harness = tempfile::tempdir().expect("harness tempdir");
+        let state = Arc::new(McpState {
+            tools: Arc::new(
+                ToolContext::for_test(workspace.path().to_path_buf(), harness.path().to_path_buf())
+                    .expect("tool context"),
+            ),
+            upstream: Arc::new(UpstreamMcpManager::empty()),
+        });
+
+        let response = handle_request(
+            &state,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "history_session_bootstrap",
+                    "arguments": {
+                        "initial_user_input": "Gemini 会话自动铸造 session_key"
+                    }
+                }
+            }),
+        );
+        let structured = &response["result"]["structuredContent"];
+        assert_eq!(structured["ok"], true, "{response}");
+        let key = structured["session_key"].as_str().expect("minted key");
+        assert!(key.starts_with("hs_"), "unexpected key: {key}");
     }
 }
